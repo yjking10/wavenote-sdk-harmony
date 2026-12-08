@@ -1,0 +1,1505 @@
+import { systemDateTime } from '@kit.BasicServicesKit';
+import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
+import { picker, fileIo as fs } from '@kit.CoreFileKit';
+import {
+  WaveNoteSDK,
+  WaveNoteSDKConfiguration,
+  WaveNoteSDKDelegate,
+  WaveNoteDiscoveredDevice,
+  WaveNoteDevice,
+  WaveNoteConnectionState,
+  WaveNoteConnectionStage,
+  WaveNoteError,
+  WaveNoteSetting,
+  WaveNoteRecordMode,
+  WaveNoteFile,
+  WaveNoteOperation,
+  WaveNoteOperationState,
+  WaveNoteTransferTransport,
+  WaveNoteDeviceSettingsDelegate,
+  WaveNoteDeviceSettings,
+  WaveNoteSettingsSnapshot,
+  WaveNoteRecordingDelegate,
+  WaveNoteRecording,
+  WaveNoteRecordingSnapshot,
+  WaveNoteFilesDelegate,
+  WaveNoteFiles,
+  WaveNoteTransferProgress,
+  WaveNoteLiveAudioDelegate,
+  WaveNoteLiveAudio,
+  WaveNoteAudioChunk,
+  WaveNoteWiFiDelegate,
+  WaveNoteWiFi,
+  WaveNoteWiFiSnapshot,
+  WaveNoteLocalAudio,
+  WaveNoteMaintenanceDelegate,
+  WaveNoteMaintenance,
+  WaveNoteDiagnosticsConfiguration
+} from '@wavenote/sdk';
+import { BuildIdentityProvider, IDENTITY_LABEL } from '../BuildIdentityProvider';
+import { DemoSync, SyncAdapter, SyncFile } from '../DemoSync';
+import { DemoRecordingClock } from '../DemoClock';
+import { DemoTransferRate, fastTransferBlockReason, parseGain, powerLabel, transferPercent, transferSpeedText } from '../DemoPresentation';
+
+@Entry
+@Component
+struct Index {
+  @State @Watch('resetPageScroll') private page: string = 'home';
+  @State private draft: string = '';
+  @State private infoTitle: string = '';
+  @State private infoText: string = '';
+  @State private ready: boolean = false;
+  @State private selecting: boolean = false;
+  @State private configured: boolean = false;
+  @State private saveLiveToFile: boolean = false;
+  @State private status: string = '未配置';
+  @State private devices: WaveNoteDiscoveredDevice[] = [];
+  @State private fileList: WaveNoteFile[] = [];
+  @State private mode: number = 1;
+  @State private settingIndex: number = 3;
+  @State private gain: string = '10';
+  @State private quality: string = '4';
+  @State private bitrate: string = '32';
+  @State private autoPowerOff: string = '10';
+  @State private detail: string = '设备状态未知';
+  @State private settingsDetail: string = '设置字段未知';
+  @State private recordingState: string = '未知';
+  @State private recordingFile: string = '未知';
+  @State private recordingTime: string = '00:00:00';
+  @State private recordingEstimated: boolean = false;
+  @State private recordMode: number = 1;
+  @State private settingsSnapshot: WaveNoteSettingsSnapshot = new WaveNoteSettingsSnapshot();
+  @State private settingBusy: boolean = false;
+  @State private fastActive: boolean = false;
+  @State private fastSwitchPending: boolean = false;
+  @State private recordingCode: number = 0;
+  @State private syncBusy: boolean = false;
+  @State private recordingBusy: boolean = false;
+  @State private syncMessage: string = '连接后检查录音状态';
+  @State private syncFiles: WaveNoteFile[] = [];
+  @State private syncRows: string[] = [];
+  @State private syncReceived: number[] = [];
+  @State private syncSpeed: number | null = null;
+  @State private syncCompleted: number = 0;
+  @State private transferState: string = '无传输';
+  @State private wifiState: string = '关闭';
+  @State private audioBytes: number = 0;
+  @State private log: string = '';
+  @State private debugLogEnabled: boolean = true;
+  @State private savedPath: string = '';
+  @State private currentSerial: string = '';
+  private sdkDelegate: WaveNoteSDKDelegate = {
+    didUpdateBluetoothState: (state): void => {
+      this.bluetoothStatus = ['未知', '无权限', '不支持', '蓝牙关闭', '蓝牙开启', '重置中'][state] ?? '未知';
+    },
+    didChangeBindingState: (state): void => {
+      this.append('绑定状态 ' + state);
+    },
+    didChangeUnbindingState: (state): void => {
+      this.append('解绑状态 ' + state);
+    },
+    didChangeConnectionState: (state: WaveNoteConnectionState, device: WaveNoteDevice | undefined): void => {
+      const wasReady = this.ready;
+      this.ready = state === WaveNoteConnectionState.READY;
+      if (this.fastActive) {
+        if (this.ready) {
+          this.finishFastIfRestored();
+        }
+        return;
+      }
+      this.status = ['已断开', '扫描中', '绑定中', '连接中', '发现服务', '已就绪', '重连中', '失败'][state];
+      if (state === WaveNoteConnectionState.READY || state === WaveNoteConnectionState.FAILED ||
+        state === WaveNoteConnectionState.DISCONNECTED) {
+        this.selecting = false;
+      }
+      if (this.ready && !wasReady) {
+        this.session++;
+        this.currentSerial = device?.serialNumber ?? this.currentSerial;
+        this.scheduleSync();
+      } else if (!this.ready && wasReady) {
+        this.session++;
+        this.stopSync();
+        this.recordingBusy = false;
+        this.settingBusy = false;
+        this.settingsSnapshot = new WaveNoteSettingsSnapshot();
+        this.recordingCode = 0;
+        this.clock.update(0, undefined, 1, Date.now() / 1000,
+          systemDateTime.getUptime(systemDateTime.TimeType.STARTUP) / 1000);
+        this.syncFiles = [];
+      }
+      if (!this.ready && this.page !== 'home') {
+        this.page = 'home';
+      }
+    },
+    didUpdateConnectionStage: (stage: WaveNoteConnectionStage): void => {
+      this.append('连接阶段 ' + stage);
+    },
+    didUpdateDiscoveredDevices: (devices: WaveNoteDiscoveredDevice[]): void => {
+      this.devices = devices;
+    },
+    didUpdateDevice: (device: WaveNoteDevice): void => {
+      this.currentSerial = device.serialNumber;
+      this.detail = `电量 ${device.battery < 0 ? '未知' : device.battery + '%'} · 固件 ${device.firmware ?? '未知'}`;
+    },
+    didReceiveError: (error: WaveNoteError): void => {
+      this.result(error);
+    }
+  };
+  @State private bluetoothStatus: string = '未知';
+  @State private pageIndex: string = '0';
+  @State private fileCount: string = '未知';
+  @State private diagnosticDays: string = '7';
+  @State private diagnosticMegabytes: string = '2';
+  private pageScroller: Scroller = new Scroller();
+  private clock: DemoRecordingClock = new DemoRecordingClock();
+  private clockTimer: number = -1;
+  private fastFallback: ((error: string | null) => void) | undefined;
+  private fastTimeout: number = -1;
+  private fastCancelling: boolean = false;
+  private fastDownloading: boolean = false;
+  private activeFile: string = '';
+  private transferRate: DemoTransferRate = new DemoTransferRate();
+  private syncTransport: WaveNoteTransferTransport = WaveNoteTransferTransport.BLUETOOTH;
+  private sync: DemoSync | undefined;
+  private syncTimer: number = -1;
+  private session: number = 0;
+  private syncOperation: WaveNoteOperation | undefined;
+  private filesDelegate: WaveNoteFilesDelegate = {
+    didUpdate: (files: WaveNoteFiles, p: WaveNoteTransferProgress): void => {
+      this.transferState =
+        `状态 ${p.state} · 下载 ${p.receivedBytes}/${p.totalBytes} · 封装 ${p.convertedBytes}/${p.totalBytes}`;
+      if (this.syncOperation?.identifier === p.operationID && this.activeFile) {
+        const index = this.syncFiles.findIndex(f => `${f.mode}:${f.name}` === this.activeFile);
+        if (index >= 0) {
+          const rows = this.syncRows.slice();
+          if (p.state === WaveNoteOperationState.PREPARING || p.state === WaveNoteOperationState.CHECKING_STORAGE) {
+            rows[index] = '检查断点';
+          } else if (p.state === WaveNoteOperationState.RESUMING) {
+            rows[index] = '继续下载';
+          } else if (p.state === WaveNoteOperationState.RUNNING) {
+            rows[index] = '正在同步';
+            this.syncSpeed = this.transferRate.sample(p.receivedBytes,
+              systemDateTime.getUptime(systemDateTime.TimeType.STARTUP) / 1000);
+          } else if (p.state === WaveNoteOperationState.FINISHING) {
+            rows[index] = `正在生成音频文件 ${transferPercent(p.convertedBytes, p.totalBytes)}%`;
+            this.syncSpeed = null;
+          } else if (p.state === WaveNoteOperationState.REPACKAGING) {
+            rows[index] = '重新封装';
+            this.syncSpeed = null;
+          }
+          this.syncRows = rows;
+          const received = this.syncReceived.slice();
+          received[index] = p.receivedBytes;
+          this.syncReceived = received;
+        }
+      }
+    }
+  };
+  private liveOperation: WaveNoteOperation | undefined;
+  private sdk: WaveNoteSDK = WaveNoteSDK.getInstance(getContext(this) as common.UIAbilityContext);
+  private provider: BuildIdentityProvider = new BuildIdentityProvider(getContext(this) as common.UIAbilityContext);
+  private operation: WaveNoteOperation | undefined;
+  private settingsDelegate: WaveNoteDeviceSettingsDelegate = {
+    didUpdate: (settings: WaveNoteDeviceSettings, snapshot: WaveNoteSettingsSnapshot): void => {
+      this.settingsSnapshot = snapshot;
+      this.settingsDetail = `设备 ${snapshot.deviceName ?? '未知'} · 固件 ${snapshot.firmwareVersion ??
+        '未知'} · Wi-Fi版本 ${snapshot.wifiVersion ?? '未知'}\n电量 ${snapshot.batteryLevel ??
+        '未知'} · 充电 ${snapshot.charging ?? '未知'} · 激活 ${snapshot.activated ??
+        '未知'}\n麦克风增益 ${snapshot.microphoneGain ?? '未知'} · 振动增益 ${snapshot.vibrationGain ??
+        '未知'} · 码率 ${snapshot.bitrate ?? '未知'} · 质量 ${snapshot.quality ??
+        '未知'}\n通话麦克风 ${snapshot.callMicrophone ?? '未知'} · 边录边传 ${snapshot.liveStreaming ??
+        '未知'} · 设备日志 ${snapshot.deviceLog ?? '未知'}\n存储 ${snapshot.storageUsed ??
+        '未知'}/${snapshot.storageTotal ?? '未知'}（固件单位） · 自动关机 ${snapshot.autoPowerOffMinutes ??
+        '未知'} 分钟\nUSB功能 ${snapshot.usbEnabled ?? '未知'} · USB连接 ${snapshot.usbConnected ?? '未知'}`;
+    }
+  };
+  private maintenanceDelegate: WaveNoteMaintenanceDelegate = {
+    didFinish: (_maintenance: WaveNoteMaintenance, _operationID: string, error: WaveNoteError | undefined): void => {
+      this.append(error ? '维护终态：失败或结果未确认' : '维护终态：已按接口约定确认');
+    }
+  };
+  private recordingDelegate: WaveNoteRecordingDelegate = {
+    didUpdate: (recording: WaveNoteRecording, snapshot: WaveNoteRecordingSnapshot): void => {
+      const previous = this.recordingCode;
+      this.clock.update(snapshot.state, snapshot.fileName, snapshot.mode, Date.now() / 1000,
+        systemDateTime.getUptime(systemDateTime.TimeType.STARTUP) / 1000);
+      this.recordingEstimated = this.clock.estimated;
+      this.recordMode = snapshot.mode;
+      this.recordingCode = snapshot.state;
+      this.recordingState = ['未知', '停止', '录音中', '暂停'][snapshot.state];
+      this.recordingFile = snapshot.fileName ?? '未知';
+      if (snapshot.state !== 1 && this.syncBusy) {
+        this.stopSync();
+      }
+      if (this.ready && (previous === 2 || previous === 3) && snapshot.state === 1) {
+        this.scheduleSync();
+      }
+    }
+  };
+  private liveDelegate: WaveNoteLiveAudioDelegate = {
+    didReceive: (audio: WaveNoteLiveAudio, chunk: WaveNoteAudioChunk): void => {
+      this.audioBytes += chunk.data.length;
+    }, didUpdate: (audio: WaveNoteLiveAudio, p: WaveNoteTransferProgress): void => {
+      this.append('实时流状态 ' + p.state);
+      if (p.state === 3 && p.file) {
+        this.savedPath = p.file;
+        this.append('实时 Ogg 已完整保存，可导出');
+      }
+      if (p.error) {
+        this.result(p.error);
+      }
+    }
+  };
+  private wifiDelegate: WaveNoteWiFiDelegate = {
+    didUpdate: (wifi: WaveNoteWiFi, snapshot: WaveNoteWiFiSnapshot): void => {
+      this.wifiState =
+        ['关闭', '启用热点', '等待系统连接', '连接 TCP', 'TCP 就绪', '关闭中', '恢复蓝牙', '失败'][snapshot.state];
+      if (this.fastActive && snapshot.state === 0) {
+        this.finishFastIfRestored();
+      }
+      if (this.fastActive && snapshot.state === 7 && snapshot.error?.operation === 'restoreBluetooth') {
+        this.failFast(
+          '蓝牙恢复失败，请重新扫描连接');
+      }
+    }
+  };
+
+  aboutToAppear(): void {
+    this.sdk.openLog(this.debugLogEnabled, message => this.appendSDKLog(message));
+    this.setupSync();
+    this.clockTimer = setInterval(() => {
+      this.recordingTime =
+        DemoRecordingClock.text(this.clock.seconds(systemDateTime.getUptime(systemDateTime.TimeType.STARTUP) / 1000));
+    }, 1000);
+    this.bluetoothStatus =
+      ['未知', '无权限', '不支持', '蓝牙关闭', '蓝牙开启', '重置中'][this.sdk.bluetoothState] ?? '未知';
+    this.sdk.delegate = this.sdkDelegate;
+    this.sdk.deviceSettings.delegate = this.settingsDelegate;
+    this.sdk.recording.delegate = this.recordingDelegate;
+    this.sdk.files.delegate = this.filesDelegate;
+    this.sdk.liveAudio.delegate = this.liveDelegate;
+    this.sdk.wifi.delegate = this.wifiDelegate;
+    this.sdk.maintenance.delegate = this.maintenanceDelegate;
+    if (!this.configured) {
+      this.configure();
+    }
+  }
+
+  aboutToDisappear(): void {
+    if (this.clockTimer >= 0) {
+      clearInterval(this.clockTimer);
+    }
+    this.session++;
+    this.stopSync();
+    this.sdk.delegate = undefined;
+    this.sdk.deviceSettings.delegate = undefined;
+    this.sdk.recording.delegate = undefined;
+    this.sdk.files.delegate = undefined;
+    this.sdk.liveAudio.delegate = undefined;
+    this.sdk.wifi.delegate = undefined;
+    this.sdk.maintenance.delegate = undefined;
+  }
+
+  onBackPress(): boolean {
+    if (this.page !== 'home') {
+      this.back();
+      return true;
+    }
+    return false;
+  }
+
+  build() {
+    Column() {
+      Row({ space: 8 }) {
+        if (this.page !== 'home') {
+          Button('返回')
+            .type(ButtonType.Normal)
+            .backgroundColor('#E7E7E7')
+            .fontColor('#1C252E')
+            .fontSize(14)
+            .onClick(() => this.back())
+        }
+        Text(this.page === 'home' ? (this.ready && this.currentSerial ? this.currentSerial : 'WaveNote') :
+          this.page === 'settings' ? '设备设置' : this.page === 'recording' ? '当前录音' :
+            this.page === 'files' ? '设备文件' : this.page === 'mic' ? '麦克风增益' :
+              this.page === 'vcs' ? '振动传感器增益' : this.page === 'power' ? '自动关机' :
+                this.page === 'info' ? this.infoTitle :
+                  this.page === 'advanced' ? '高级工具' : this.page === 'live' ? '实时音频' : '维护与诊断')
+          .fontSize(this.page === 'home' && this.ready ? 14 : 20)
+          .fontWeight(this.page === 'home' && this.ready ? FontWeight.Normal : FontWeight.Bold)
+          .fontColor(this.page === 'home' && this.ready ? '#176C83' : '#1C252E')
+          .layoutWeight(1)
+          .onClick(() => {
+            if (this.page === 'home') {
+              this.openSettings();
+            }
+          })
+        if (this.page === 'home') {
+          Button('导出日志')
+            .type(ButtonType.Normal)
+            .backgroundColor('#E7E7E7')
+            .fontColor('#1C252E')
+            .fontSize(14)
+            .onClick(() => this.exportDiagnostics())
+        }
+      }
+      .padding({
+        left: 20,
+        right: 20,
+        top: 12,
+        bottom: 12
+      })
+      .width('100%')
+      .backgroundColor('#FFFFFF')
+
+      Scroll(this.pageScroller) {
+        Column({ space: 0 }) {
+          if (this.page === 'home') {
+            this.title('连接设备')
+            this.listRow(this.status === '扫描中' ? '正在扫描…' : '开始扫描', '', () => {
+              if (!this.configured) {
+                this.configure();
+              }
+              if (this.configured) {
+                void this.scan();
+              }
+            },!this.selecting && !this.ready && this.status !== '扫描中')
+            this.listRow('蓝牙：' + this.bluetoothStatus, '', () => {
+            })
+            Text(this.status)
+              .fontSize(13)
+              .fontColor('#5A6773')
+              .width('100%')
+              .padding({
+                left: 20,
+                right: 20,
+                top: 12,
+                bottom: 12
+              })
+            this.note(IDENTITY_LABEL)
+            if (this.status === '扫描中') {
+              this.listRow('停止扫描', '', () => this.sdk.stopScanning())
+            }
+            if (this.fastActive && !this.ready) {
+              this.listRow('关闭 Wi-Fi 快传', this.wifiState + ' · ' + this.syncMessage, () => this.toggleFast())
+            }
+            if (this.ready) {
+              this.title('录音控制')
+              if (this.recordingCode === 1 && !this.syncBusy && !this.recordingBusy && !this.fastActive) {
+                this.listRow('开始录音', '设备空闲时开始录音', () => this.controlRecording(true), true)
+              } else {
+                this.listRow('开始录音', '设备空闲时开始录音', () => this.controlRecording(true), false)
+              }
+              if ((this.recordingCode === 2 || this.recordingCode === 3) && !this.syncBusy &&
+                !this.recordingBusy && !this.fastActive) {
+                this.listRow('停止录音', '结束正在进行或已暂停的录音', () => this.controlRecording(false), true, true)
+              } else {
+                this.listRow('停止录音', '结束正在进行或已暂停的录音', () => this.controlRecording(false), false, true)
+              }
+              if (this.recordingCode === 2 || this.recordingCode === 3) {
+                this.title('当前录音')
+                this.listRow(this.recordingCode === 3 ? '录音已暂停' : '正在录音',
+                  '点击查看当前文件名和录音时长 · 文件同步已暂停', () => {
+                    this.page = 'recording';
+                  })
+              } else {
+                this.title('录音文件')
+                this.syncRow()
+                this.listRow(this.fastSwitchPending ? '正在切换 Wi-Fi 快传' : this.fastActive ? '关闭 Wi-Fi 快传' : '使用 Wi-Fi 快传', this.wifiState,
+                  () => this.toggleFast())
+                ForEach(this.syncFiles, (file: WaveNoteFile, index: number) => {
+                  Row({ space: 12 }) {
+                    Column({ space: 4 }) {
+                      Text(file.name).fontSize(16).fontColor('#1C252E').width('100%')
+                      Text(`${file.mode === 1 ? 'Note' : 'Call'} · ${this.syncRows[index] ??
+                        '等待同步'} · ${transferPercent(this.syncReceived[index] ?? 0, file.size)}%${
+                        this.syncBusy && this.activeFile === `${file.mode}:${file.name}` ?
+                          transferSpeedText(this.syncRows[index] ?? '', this.syncSpeed) : ''}`)
+                        .fontSize(13)
+                        .fontColor('#5A6773')
+                        .width('100%')
+                    }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+                    if (this.syncRows[index] === '同步完成') {
+                      Button('导出')
+                        .type(ButtonType.Normal)
+                        .enabled(!this.syncBusy)
+                        .onClick(() => this.exportLocalAudio(file))
+                    } else {
+                      Progress({
+                        value: transferPercent(this.syncReceived[index] ?? 0, file.size),
+                        total: 100,
+                        type: ProgressType.Linear
+                      }).width(80).color('#176C83')
+                    }
+                  }
+                  .width('100%')
+                  .constraintSize({ minHeight: 74 })
+                  .padding({
+                    left: 20,
+                    right: 20,
+                    top: 14,
+                    bottom: 14
+                  })
+                  .backgroundColor('#FFFFFF')
+                  .border({ width: { bottom: 1 }, color: '#E8ECEF' })
+                  .gesture(LongPressGesture().onAction(() => {
+                    if (!this.syncBusy && this.syncRows[index] === '同步完成') {
+                      this.deleteLocal(file);
+                    }
+                  }))
+                }, (file: WaveNoteFile) => `${file.mode}:${file.name}`)
+                this.note(
+                  '音频仅保存在本机。长按已完成文件可删除本地音频；停止同步会保留断点，如设备未确认停止，需重新连接。')
+              }
+              this.listRow('设备设置', this.detail, () => this.openSettings(),!this.syncBusy && !this.fastActive)
+              this.listRow('设备文件与快传', this.transferState, () => {
+                this.page = 'files';
+                this.loadFiles();
+              },!this.syncBusy && !this.fastActive)
+            } else if (!this.fastActive && !this.selecting) {
+              this.title('附近设备')
+              if (this.devices.length === 0) {
+                this.note('扫描后，附近的 Note 设备会显示在这里。')
+              }
+              ForEach(this.devices, (device: WaveNoteDiscoveredDevice) => {
+                this.listRow(device.serialNumber, `${device.name ?? 'Note'} · ${device.rssi} dBm`,
+                  () => this.bindConnect(device))
+              }, (device: WaveNoteDiscoveredDevice) => device.serialNumber)
+            }
+            this.listRow('维护与诊断', '', () => {
+              this.page = 'maintenance';
+            })
+          }
+          if (this.page === 'settings') {
+            this.title('通用')
+            this.listRow('刷新设备状态', '', () => this.sdk.refreshDeviceInformation(), !this.settingBusy)
+            Text(this.status)
+              .fontSize(13)
+              .fontColor('#5A6773')
+              .width('100%')
+              .padding({
+                left: 20,
+                right: 20,
+                top: 12,
+                bottom: 12
+              })
+            this.listRow('设备名称', this.settingsSnapshot.deviceName ?? '未知', () => {
+            })
+            this.listRow('SN', this.currentSerial || '未知', () => {
+            })
+            this.listRow('模式', this.recordMode === 1 ? 'Note 模式' : 'Call 模式', () => this.showInfo('录音模式',
+              `当前：${this.recordMode === 1 ? 'Note 模式' :
+                'Call 模式'}\n\n请使用设备物理开关切换模式，页面随设备状态更新。`))
+            this.listRow('电量', this.settingsSnapshot.batteryLevel === undefined ? '未知' :
+              `${this.settingsSnapshot.batteryLevel}% · ${this.settingsSnapshot.charging === 1 ? '充电中' :
+                this.settingsSnapshot.charging === 0 ? '未充电' : '未知'}`, () => this.showInfo('电量', this.detail))
+            this.listRow('存储',
+              `${this.settingsSnapshot.storageUsed ?? '未知'} / ${this.settingsSnapshot.storageTotal ?? '未知'}`,
+              () => this.showInfo('设备存储', '容量保留设备原始单位，此页面仅查看使用情况。'))
+            this.listRow('固件版本', this.settingsSnapshot.firmwareVersion ?? '未知', () => {
+            })
+            this.listRow('自动关机', powerLabel(this.settingsSnapshot.autoPowerOffMinutes), () => {
+              this.page = 'power';
+            }, !this.settingBusy)
+            this.title('隐私与安全')
+            Row() {
+              Text('USB 访问 · ' + (this.settingsSnapshot.usbEnabled === 1 ? '已开启' :
+                this.settingsSnapshot.usbEnabled === 0 ? '已关闭' : '未知'))
+                .fontSize(16)
+                .fontColor('#1C252E')
+                .layoutWeight(1);
+              Toggle({ type: ToggleType.Switch, isOn: this.settingsSnapshot.usbEnabled === 1 })
+                .enabled(!this.settingBusy &&
+                  (this.settingsSnapshot.usbEnabled === 0 || this.settingsSnapshot.usbEnabled === 1))
+                .onChange(v => this.settingControl(done => {
+                  this.sdk.deviceSettings.setUSBEnabled(v, done)
+                }))
+            }.padding(20).width('100%').backgroundColor('#FFFFFF')
+
+            this.note('开启后允许通过 USB 访问设备内容。此状态不表示线缆是否连接。')
+            this.title('高级录音设置')
+            this.listRow('麦克风增益', String(this.settingsSnapshot.microphoneGain ?? '未知'), () => {
+              this.draft = this.settingsSnapshot.microphoneGain?.toString() ?? '';
+              this.page = 'mic';
+            }, !this.settingBusy)
+            this.listRow('振动传感器增益', String(this.settingsSnapshot.vibrationGain ?? '未知'), () => {
+              this.draft = this.settingsSnapshot.vibrationGain?.toString() ?? '';
+              this.page = 'vcs';
+            }, !this.settingBusy)
+            this.note('原始整数 0–255，数值不代表分贝或百分比。')
+            this.title('调试')
+            Row() {
+              Text('设备文件 Log · ' + (this.settingsSnapshot.deviceLog === 1 ? '打开' :
+                this.settingsSnapshot.deviceLog === 0 ? '关闭' : '未知'))
+                .fontSize(16)
+                .fontColor('#1C252E')
+                .layoutWeight(1);
+              Toggle({ type: ToggleType.Switch, isOn: this.settingsSnapshot.deviceLog === 1 })
+                .enabled(!this.settingBusy && this.settingsSnapshot.deviceLog !== undefined)
+                .onChange(v => this.settingControl(done => {
+                  this.sdk.maintenance.setDeviceLogEnabled(v, done)
+                }))
+            }.padding(20).width('100%').backgroundColor('#FFFFFF')
+
+            this.note('设备日志与 SDK 调试日志独立。')
+            this.title('连接管理')
+            this.listRow('断开连接', '', () => this.sdk.disconnectDevice(), !this.settingBusy, true)
+            this.listRow('解绑设备', '',
+              () => this.confirm('解绑当前设备', () => this.sdk.unbindCurrentDevice(e => this.result(e))),
+              !this.settingBusy, true)
+            this.listRow('解绑设备并清空内容', 'R202 会清空设备内容',
+              () => this.confirm('解绑并清空 R202 文件（R201仅解绑）',
+                () => this.sdk.unbindCurrentDevice(true, e => this.result(e))), !this.settingBusy, true)
+            this.note(IDENTITY_LABEL)
+            this.listRow('高级工具', '', () => {
+              this.page = 'advanced';
+            })
+          }
+          if (this.page === 'mic' || this.page === 'vcs') {
+            this.title('原始增益值')
+            this.note('请输入 0–255 整数，点击保存后等待设备回读确认。')
+            TextInput({ text: this.draft, placeholder: '0–255' })
+              .type(InputType.Number)
+              .fontSize(28)
+              .margin({
+                left: 20,
+                right: 20,
+                top: 16,
+                bottom: 16
+              })
+              .enabled(!this.settingBusy)
+              .onChange(v => this.draft = v)
+            Row({ space: 8 }) {
+              Button('−1').layoutWeight(1).enabled(!this.settingBusy).onClick(() => {
+                this.draft = String(Math.max(0, (parseGain(this.draft) ?? 0) - 1));
+              })
+              Button('+1').layoutWeight(1).enabled(!this.settingBusy).onClick(() => {
+                this.draft = String(Math.min(255, (parseGain(this.draft) ?? 0) + 1));
+              })
+            }.padding({ left: 20, right: 20 }).width('100%')
+
+            this.listRow('保存', '', () => this.saveGain(), !this.settingBusy)
+            Text(this.status)
+              .fontSize(13)
+              .fontColor('#5A6773')
+              .width('100%')
+              .padding({
+                left: 20,
+                right: 20,
+                top: 12,
+                bottom: 12
+              })
+          }
+          if (this.page === 'power') {
+            this.title('空闲等待时间')
+            this.note('当前：' + powerLabel(this.settingsSnapshot.autoPowerOffMinutes))
+            ForEach([1, 15, 30, 60, 300, 0], (minutes: number) => {
+              this.listRow(powerLabel(minutes), this.settingsSnapshot.autoPowerOffMinutes === minutes ? '已选择' : '',
+                () => this.settingControl(done => {
+                  this.sdk.deviceSettings.setAutoPowerOff(minutes, done)
+                }), !this.settingBusy)
+            }, (minutes: number) => String(minutes))
+            Text(this.status)
+              .fontSize(13)
+              .fontColor('#5A6773')
+              .width('100%')
+              .padding({
+                left: 20,
+                right: 20,
+                top: 12,
+                bottom: 12
+              })
+            this.listRow('立即关机', '将中断设备连接；结果可能未确认',
+              () => this.confirm('立即关机', () => this.settingControl(done => {
+                this.sdk.maintenance.shutdown(done)
+              })), !this.settingBusy, true)
+          }
+          if (this.page === 'info') {
+            this.note(this.infoText)
+          }
+          if (this.page === 'recording') {
+            this.title('当前录音')
+            this.listRow('状态', this.recordingState, () => {
+            })
+            this.listRow('文件名称', this.recordingFile, () => {
+            })
+            this.listRow(this.recordingEstimated ? '录音时长（估算）' : '本次连接已观察时长', this.recordingTime, () => {
+            })
+            this.note(
+              '设备没有提供总时长字段。文件名含有效 Unix 秒时间戳时据此估算，并扣除本次连接观察到的暂停；连接前的暂停无法还原。停止录音后自动同步文件。')
+            this.listRow('实时音频工具', '', () => {
+              this.page = 'live';
+            })
+          }
+          if (this.page === 'advanced') {
+            Text(this.detail).width('100%')
+            Text(this.settingsDetail).fontSize(13).width('100%')
+            Button('刷新设备信息').onClick(() => this.sdk.refreshDeviceInformation())
+            Select([{ value: '录音状态' }, { value: '通话麦克风' }, { value: '硬件信息' }, { value: '电量' },
+              { value: '充电状态' }, { value: '麦克风增益' }, { value: '振动增益' }, { value: '码率' },
+              { value: '质量' }, { value: '边录边传' }, { value: '设备日志' }, { value: '激活状态' }, { value: '存储' },
+              { value: '自动关机' }, { value: 'Wi-Fi版本' }, { value: 'USB连接' }])
+              .selected(3)
+              .onSelect(index => this.settingIndex = index >= 11 ? index + 1 : index)
+            Button('查询所选状态').onClick(() => {
+              this.operation =
+                this.sdk.deviceSettings.query(this.settingIndex as WaveNoteSetting, (_, e) => this.result(e));
+            })
+            Row() {
+              TextInput({ text: this.gain, placeholder: '增益0–255' }).layoutWeight(1).onChange(v => this.gain = v);
+              Button('麦克风').onClick(() => this.settingControl(done => {
+                this.sdk.deviceSettings.setMicrophoneGain(Number(this.gain), done)
+              }));
+              Button('振动').onClick(() => this.settingControl(done => {
+                this.sdk.deviceSettings.setVibrationGain(Number(this.gain), done)
+              }))
+            }
+
+            Row() {
+              TextInput({ text: this.bitrate, placeholder: '码率8–128' })
+                .layoutWeight(1)
+                .onChange(v => this.bitrate = v);
+              Button('设置码率')
+                .onClick(() => this.sdk.deviceSettings.setBitrate(Number(this.bitrate), e => this.result(e)))
+            }
+
+            Row() {
+              TextInput({ text: this.quality, placeholder: '质量1–8' }).layoutWeight(1).onChange(v => this.quality = v);
+              Button('设置质量')
+                .onClick(() => this.sdk.deviceSettings.setQuality(Number(this.quality), e => this.result(e)))
+            }
+
+            Row() {
+              TextInput({ text: this.autoPowerOff, placeholder: '自动关机分钟' })
+                .layoutWeight(1)
+                .onChange(v => this.autoPowerOff = v);
+              Button('设置关机').onClick(() => this.settingControl(done => {
+                this.sdk.deviceSettings.setAutoPowerOff(Number(this.autoPowerOff), done)
+              }))
+            }
+
+            Text('自动关机预设（分钟）').fontSize(13).width('100%')
+            Row({ space: 4 }) {
+              ForEach([1, 15, 30, 60, 300, 0], (minutes: number) => {
+                Button(minutes === 0 ? '关闭' : String(minutes))
+                  .enabled(!this.settingBusy)
+                  .onClick(() => this.settingControl(done => {
+                    this.sdk.deviceSettings.setAutoPowerOff(minutes, done)
+                  }))
+              }, (minutes: number) => String(minutes))
+            }
+
+          }
+          if (this.page === 'live') {
+            this.title('实时 Opus')
+            this.note(`接收原始流 ${this.audioBytes} 字节`)
+            Button('刷新录音状态').onClick(() => {
+              this.operation = this.sdk.recording.refresh((_, error) => this.result(error));
+            })
+            Row({ space: 8 }) {
+              Button('开始').onClick(() => this.sdk.recording.start(e => this.result(e)));
+              Button('暂停').onClick(() => this.sdk.recording.pause(e => this.result(e)));
+              Button('恢复').onClick(() => this.sdk.recording.resume(e => this.result(e)));
+              Button('停止').onClick(() => this.sdk.recording.stop(e => this.result(e)))
+            }
+
+            Row() {
+              Text('接收时保存 Ogg（需从头接收）').layoutWeight(1);
+              Toggle({ type: ToggleType.Switch, isOn: this.saveLiveToFile }).onChange(v => this.saveLiveToFile = v)
+            }
+
+            Text('命名录音自动保留断点；停止后选择对应文件下载，可复用已有数据。').fontSize(13).width('100%')
+            Row({ space: 8 }) {
+              Button('接收实时流').onClick(() => {
+                if (this.saveLiveToFile) {
+                  this.liveOperation =
+                    this.sdk.liveAudio.start(this.sdk.privateStorageDirectory + '/live-' + Date.now() + '.ogg',
+                      e => this.result(e));
+                } else {
+                  this.liveOperation = this.sdk.liveAudio.start(e => this.result(e));
+                }
+              });
+              Button('停止接收').onClick(() => this.sdk.liveAudio.stop(e => this.result(e)))
+            }
+
+            Button('取消实时接收').onClick(() => this.liveOperation?.cancel())
+
+          }
+          if (this.page === 'files') {
+            this.title('设备文件与快传')
+            Text(this.wifiState).width('100%');
+            Text(this.transferState).fontSize(13).width('100%')
+            Row({ space: 8 }) {
+              Button('Note文件').onClick(() => {
+                this.mode = 1;
+                this.loadFiles();
+              });
+              Button('Call文件').onClick(() => {
+                this.mode = 2;
+                this.loadFiles();
+              });
+              Button('取消操作').onClick(() => this.operation?.cancel())
+            }
+
+            Text(`当前模式 ${this.mode === 1 ? 'Note' : 'Call'} · 文件总数 ${this.fileCount}`).width('100%')
+            Row() {
+              Button('查询数量').onClick(() => this.queryFileCount());
+              TextInput({ text: this.pageIndex, placeholder: '页索引0–200000' })
+                .layoutWeight(1)
+                .onChange(v => this.pageIndex = v);
+              Button('查询分页').onClick(() => this.loadPage())
+            }
+
+            Row({ space: 8 }) {
+              Button('开启Wi-Fi快传').onClick(() => {
+                this.operation = this.sdk.wifi.open(e => this.result(e));
+              });
+              Button('退出快传').onClick(() => {
+                this.operation = this.sdk.wifi.close(e => this.result(e));
+              })
+            }
+
+            ForEach(this.fileList, (file: WaveNoteFile) => {
+              Column({ space: 4 }) {
+                Text(file.name).fontSize(16).width('100%');
+                Text(`${file.size} 字节 · ${this.transferState}`).fontSize(13).fontColor('#738087').width('100%')
+                Row({ space: 8 }) {
+                  Button('下载').onClick(() => this.download(file, false,true));
+                  Button('续传').onClick(() => this.download(file, true, true));
+                  Button('删除设备文件')
+                    .onClick(() => this.confirm('删除设备文件', () => this.sdk.files.delete(file, e => {
+                      this.result(e);
+                      if (!e) {
+                        this.loadFiles();
+                      }
+                    })))
+                }
+
+                Button('下载后删除源文件')
+                  .onClick(() => this.confirm('下载完成后删除设备源文件', () => this.download(file, false, true)))
+                Row({ space: 8 }) {
+                  Button('查找本地音频').onClick(() => this.localAudio(file));
+                  Button('删除本地音频').onClick(() => this.deleteLocal(file))
+                }
+              }.padding(16).width('100%').backgroundColor('#ffffff').border({ width: { bottom: 1 }, color: '#e8ecef' })
+            }, (file: WaveNoteFile) => `${file.mode}-${file.name}`)
+            Button('导出已下载 Ogg').enabled(this.savedPath.length > 0).onClick(() => {
+              void this.exportFile(this.savedPath, 'WaveNote.ogg');
+            })
+            Button('清除当前用户下载缓存及断点')
+              .onClick(() => this.confirm('清除本地音频', () => this.sdk.files.clearLocalAudio(e => this.result(e))))
+          }
+          if (this.page === 'maintenance') {
+            this.title('维护与诊断')
+            Row({ space: 8 }) {
+              Button('恢复设置')
+                .onClick(
+                  () => this.confirm('恢复设备设置', () => this.sdk.maintenance.restoreSettings(e => this.result(e))));
+              Button('恢复并清空')
+                .onClick(
+                  () => this.confirm('恢复并清空设备', () => this.sdk.maintenance.restoreAndErase(e => this.result(e))))
+            }
+
+            Row({ space: 8 }) {
+              Button('激活')
+                .onClick(() => this.confirm('硬件激活', () => this.sdk.maintenance.activate(e => this.result(e))));
+              Button('停用')
+                .onClick(() => this.confirm('硬件停用', () => this.sdk.maintenance.deactivate(e => this.result(e))));
+              Button('关机')
+                .onClick(() => this.confirm('设备关机', () => this.sdk.maintenance.shutdown(e => this.result(e))))
+            }
+
+            Text('杰理 OTA 暂不支持；原始 Opus 不包含解码或播放。').fontSize(13).width('100%')
+            Row({ space: 8 }) {
+              Button('开启设备日志').onClick(() => this.sdk.maintenance.setDeviceLogEnabled(true, e => this.result(e)));
+              Button('关闭设备日志').onClick(() => this.sdk.maintenance.setDeviceLogEnabled(false, e => this.result(e)))
+            }
+
+            Row() {
+              Text('SDK 调试日志').layoutWeight(1);
+              Toggle({ type: ToggleType.Switch, isOn: this.debugLogEnabled })
+                .onChange(v => {
+                  this.debugLogEnabled = v;
+                  this.sdk.openLog(v, message => this.appendSDKLog(message));
+                })
+            }
+
+            Row() {
+              Text('本地生产诊断').layoutWeight(1);
+              Toggle({ type: ToggleType.Switch, isOn: false }).onChange(v => {
+                try {
+                  this.sdk.setProductionDiagnosticsEnabled(v);
+                } catch {
+                  this.append('请先应用配置');
+                }
+              })
+            }
+
+            Row() {
+              TextInput({ text: this.diagnosticDays, placeholder: '诊断保留天数' })
+                .layoutWeight(1)
+                .onChange(v => this.diagnosticDays = v);
+              TextInput({ text: this.diagnosticMegabytes, placeholder: '诊断容量MiB' })
+                .layoutWeight(1)
+                .onChange(v => this.diagnosticMegabytes = v);
+              Button('应用诊断策略').onClick(() => this.configureDiagnostics())
+            }
+
+            Row({ space: 8 }) {
+              Button('导出日志').onClick(() => this.exportDiagnostics());
+              Button('清除诊断').onClick(() => this.sdk.clearDiagnostics(e => this.result(e)))
+            }
+
+            Text(this.log).fontSize(12).fontColor('#415860').width('100%').copyOption(CopyOptions.LocalDevice)
+          }
+        }.width('100%').alignItems(HorizontalAlign.Start)
+      }.align(Alignment.Top).width('100%').layoutWeight(1)
+    }.width('100%').height('100%').backgroundColor('#F2F4F6')
+  }
+
+  private resetPageScroll(): void {
+    setTimeout(() => {
+      this.pageScroller.scrollTo({ xOffset: 0, yOffset: 0 });
+    }, 0);
+  }
+
+  private setupSync(): void {
+    const adapter: SyncAdapter = {
+      recording: (done): void => {
+        this.syncOperation = this.sdk.recording.refresh((value, error) => {
+          setTimeout(
+            () => done(value?.state ?? 0, error ? `录音状态查询失败 ${error.code} · ${error.operation}` : null), 0)
+        });
+      },
+      list: (mode, done): void => {
+        this.syncOperation = this.sdk.files.list(mode as WaveNoteRecordMode, (files, error) => {
+          setTimeout(() => done(files ?? null, error ? `文件列表失败 ${error.code} · ${error.operation}` : null), 0)
+        });
+      },
+      prepare: (done): void => {
+        if (!this.fastActive) {
+          done(null);
+          return;
+        }
+        this.syncMessage = '正在开启 Wi-Fi 快传…';
+        this.syncOperation = this.sdk.wifi.startFastTransfer(error => {
+          this.syncOperation = undefined;
+          if (!this.fastActive) {
+            return;
+          }
+          if (this.fastCancelling) {
+            setTimeout(() => this.closeFast(), 0);
+            return;
+          }
+          if (!error) {
+            setTimeout(() => done(null), 0);
+            return;
+          }
+          if (error.code === 1206 &&
+            (error.operation === 'hotspotDenied' || error.operation === 'hotspotJoinTimeout')) {
+            this.fastFallback = done;
+            this.syncMessage = '等待蓝牙恢复后继续同步…';
+            this.armFastTimeout();
+            this.finishFastIfRestored();
+          } else {
+            setTimeout(() => done(`Wi-Fi 快传失败 ${error.code} · ${error.operation}`), 0);
+          }
+        });
+      },
+      find: (file, done): void => {
+        this.sdk.files.findLocalAudio(this.currentSerial, file.mode as WaveNoteRecordMode, file.name,
+          (audio, error) => {
+            done(audio?.rawBytes ?? null, error ? `本地查询失败 ${error.code} · ${error.operation}` : null);
+          });
+      },
+      download: (file, done): (() => void) => {
+        const item = new WaveNoteFile(file.name, file.size, file.mode as WaveNoteRecordMode);
+        this.fastDownloading = this.fastActive;
+        this.activeFile = `${file.mode}:${file.name}`;
+        this.transferRate = new DemoTransferRate();
+        this.syncSpeed = null;
+        const op = this.sdk.files.downloadToStorage(item, this.syncTransport, true, (audio, error) => {
+          this.fastDownloading = false;
+          this.activeFile = '';
+          this.syncSpeed = null;
+          if (audio) {
+            this.savedPath = audio.file;
+          }
+          setTimeout(() => {
+            if (this.fastCancelling) {
+              this.closeFast();
+            }
+            done(error ? `同步失败 ${error.code} · ${error.operation}` : audio ? null : '下载未交付完整音频',
+              !!audio || error?.code === 1017);
+          }, 0);
+        }, true);
+        this.syncOperation = op;
+        return () => op.cancel();
+      },
+      row: (file, status): void => {
+        const index = this.syncFiles.findIndex(f => f.mode === file.mode && f.name === file.name);
+        if (index >= 0) {
+          const rows = this.syncRows.slice();
+          rows[index] = status;
+          this.syncRows = rows;
+          if (status === '同步完成') {
+            const received = this.syncReceived.slice();
+            received[index] = file.size;
+            this.syncReceived = received;
+          }
+        }
+      },
+      changed: (files, completed, message): void => {
+        if (files.length !== this.syncFiles.length || files.some(
+          (file: SyncFile, index: number) => this.syncFiles[index]?.name !== file.name ||
+            this.syncFiles[index]?.mode !== file.mode || this.syncFiles[index]?.size !== file.size)) {
+          this.syncRows = files.map(() => '等待同步');
+          this.syncReceived = files.map(() => 0);
+        }
+        this.syncFiles =
+          files.map((file: SyncFile) => new WaveNoteFile(file.name, file.size, file.mode as WaveNoteRecordMode));
+        this.syncCompleted = completed;
+        this.syncMessage = message;
+        this.syncBusy = this.sync?.busy ?? false;
+      },
+      finished: (message): void => {
+        this.syncBusy = false;
+        this.syncOperation = undefined;
+        if (this.fastActive) {
+          if (this.sdk.wifi.snapshot.state === 0) {
+            this.wifiState = this.syncFiles.length === 0 && message.startsWith('同步完成') ?
+              '设备没有可同步的文件，未开启 Wi-Fi 快传' : message;
+          }
+          this.closeFast();
+        }
+      }
+    };
+    this.sync = new DemoSync(adapter);
+  }
+
+  private armFastTimeout(): void {
+    if (this.fastTimeout >= 0) {
+      clearTimeout(this.fastTimeout);
+    }
+    this.fastTimeout = setTimeout(() => this.failFast('蓝牙恢复超时，请重新扫描连接'), 60000);
+  }
+
+  private failFast(message: string): void {
+    if (this.fastTimeout >= 0) {
+      clearTimeout(this.fastTimeout);
+    }
+    this.fastTimeout = -1;
+    this.fastFallback = undefined;
+    this.fastActive = false;
+    this.fastCancelling = false;
+    this.syncTransport = WaveNoteTransferTransport.BLUETOOTH;
+    this.sync?.stop();
+    this.syncMessage = message;
+  }
+
+  private finishFastIfRestored(): void {
+    if (!this.fastActive || !this.ready || this.sdk.wifi.snapshot.state !== 0) {
+      return;
+    }
+    if (this.fastTimeout >= 0) {
+      clearTimeout(this.fastTimeout);
+    }
+    this.fastTimeout = -1;
+    const fallback = this.fastFallback;
+    this.fastFallback = undefined;
+    this.fastActive = false;
+    this.fastCancelling = false;
+    this.syncTransport = WaveNoteTransferTransport.BLUETOOTH;
+    if (fallback) {
+      this.syncMessage = '已恢复蓝牙，继续同步文件';
+      fallback(null);
+    } else {
+      this.syncMessage += ' · 蓝牙已恢复';
+    }
+  }
+
+  private closeFast(): void {
+    if (!this.fastActive) {
+      return;
+    }
+    this.armFastTimeout();
+    const state = this.sdk.wifi.snapshot.state;
+    if (state === 4 && (!this.fastCancelling || !this.fastDownloading)) {
+      this.syncMessage += ' · 正在关闭 Wi-Fi';
+      setTimeout(() => {
+        if (this.fastActive && this.sdk.wifi.snapshot.state === 4) {
+          this.sdk.wifi.stopFastTransfer(error => {
+            if (error) {
+              this.append(`关闭 Wi-Fi 失败 ${error.code} · ${error.operation}`);
+            }
+          });
+        }
+      }, 0);
+    } else if (state === 0) {
+      this.finishFastIfRestored();
+    }
+  }
+
+  private toggleFast(): void {
+    if (this.fastSwitchPending) {
+      return;
+    }
+    if (this.fastActive) {
+      this.fastCancelling = true;
+      this.stopSync();
+      this.closeFast();
+      return;
+    }
+    const reason = fastTransferBlockReason(this.ready, this.recordingCode, this.recordingBusy, false);
+    if (reason) {
+      this.status = reason;
+      this.wifiState = reason;
+      this.append(this.status);
+      return;
+    }
+    if (this.syncBusy && this.sync) {
+      const session = this.session;
+      if (this.syncTimer >= 0) {
+        clearTimeout(this.syncTimer);
+        this.syncTimer = -1;
+      }
+      this.fastSwitchPending = true;
+      this.wifiState = '正在保存当前下载断点，随后切换 Wi-Fi 快传…';
+      this.sync.stopForSwitch(safe => {
+        setTimeout(() => {
+          if (!this.fastSwitchPending) return;
+          this.fastSwitchPending = false;
+          if (!safe || !this.ready || this.session !== session) {
+            this.wifiState = '停止同步失败或连接已断开，未切换 Wi-Fi 快传';
+            return;
+          }
+          this.toggleFast();
+        }, 0);
+      });
+      return;
+    }
+    this.fastActive = true;
+    this.fastCancelling = false;
+    this.syncTransport = WaveNoteTransferTransport.WIFI;
+    this.wifiState = '正在检查录音状态和文件列表…';
+    this.startSync();
+  }
+
+  private scheduleSync(): void {
+    if (this.syncTimer >= 0) {
+      clearTimeout(this.syncTimer);
+    }
+    const session = this.session;
+    this.syncTimer = setTimeout(() => {
+      this.syncTimer = -1;
+      if (this.ready && this.session === session && !this.syncBusy) {
+        this.startSync();
+      }
+    }, 1500);
+  }
+
+  private startSync(): void {
+    if (!this.ready || this.syncBusy || this.recordingBusy || this.fastSwitchPending) {
+      return;
+    }
+    this.syncBusy = true;
+    this.sync?.start();
+  }
+
+  private stopSync(): void {
+    this.fastSwitchPending = false;
+    if (this.syncTimer >= 0) {
+      clearTimeout(this.syncTimer);
+      this.syncTimer = -1;
+    }
+    const operation = this.syncOperation;
+    operation?.cancel();
+    this.sync?.stop();
+    this.syncOperation = undefined;
+    this.syncSpeed = null;
+  }
+
+  private controlRecording(start: boolean): void {
+    if (!this.ready || this.syncBusy || this.recordingBusy) {
+      return;
+    }
+    if (start && this.recordingCode !== 1) {
+      return;
+    }
+    if (!start && this.recordingCode !== 2 && this.recordingCode !== 3) {
+      return;
+    }
+    this.recordingBusy = true;
+    const session = this.session;
+    const done = (error: WaveNoteError | undefined): void => {
+      if (session === this.session) {
+        this.recordingBusy = false;
+        this.result(error);
+      }
+    };
+    if (start) {
+      this.sdk.recording.start(done);
+    } else {
+      this.sdk.recording.stop(done);
+    }
+  }
+
+  private settingControl(action: (done: (error: WaveNoteError | undefined) => void) => void): void {
+    if (!this.ready || this.syncBusy || this.fastActive || this.settingBusy) {
+      return;
+    }
+    this.settingBusy = true;
+    const session = this.session;
+    action(error => {
+      if (this.session === session) {
+        this.settingBusy = false;
+        this.result(error);
+      }
+    });
+  }
+
+  private append(value: string): void {
+    this.log = (value + '\n' + this.log).slice(0, 6000);
+  }
+
+  private appendSDKLog(message: string): void {
+    console.info(message);
+    this.append(message);
+  }
+
+  private result(error: WaveNoteError | undefined): void {
+    this.status = error ? `操作未完成 ${error.code} · ${error.operation}` : '已保存并确认设备状态';
+    this.append(this.status);
+  }
+
+  private configure(): void {
+    try {
+      this.session++;
+      this.stopSync();
+      this.sdk.configure(new WaveNoteSDKConfiguration('demo-user', true, 2, this.provider, true));
+      this.configured = true;
+      this.currentSerial = '';
+      this.savedPath = '';
+      this.fileList = [];
+      this.status = '已配置，请扫描并选择设备';
+      this.page = 'home';
+    } catch {
+      this.status = '配置失败，请检查用户标识';
+      this.append(this.status);
+    }
+  }
+
+  private async scan(): Promise<void> {
+    try {
+      const permissions: Permissions[] = ['ohos.permission.ACCESS_BLUETOOTH'];
+      const result = await abilityAccessCtrl.createAtManager()
+        .requestPermissionsFromUser(getContext(this) as common.UIAbilityContext, permissions);
+      if (result.authResults.some(v => v !== 0)) {
+        this.status = '蓝牙权限被拒绝，请到系统设置授权';
+        this.append(this.status);
+        return;
+      }
+      this.bluetoothStatus =
+        ['未知', '无权限', '不支持', '蓝牙关闭', '蓝牙开启', '重置中'][this.sdk.bluetoothState] ?? '未知';
+      this.sdk.startScanning();
+    } catch {
+      this.status = '无法扫描，请检查蓝牙及权限';
+      this.append(this.status);
+    }
+  }
+
+  private bindConnect(device: WaveNoteDiscoveredDevice): void {
+    if (this.selecting || this.ready) {
+      return;
+    }
+    const latest = this.devices.find(d => d.serialNumber === device.serialNumber);
+    if (!latest) {
+      this.append('设备已过期，请重新扫描');
+      return;
+    }
+    this.selecting = true;
+    this.status = '正在绑定…';
+    this.sdk.bind(latest, (bound: WaveNoteDiscoveredDevice | undefined, error: WaveNoteError | undefined) => {
+      if (error) {
+        this.selecting = false;
+        this.status = '绑定失败';
+        this.result(error);
+        return;
+      }
+      if (bound) {
+        this.status = '绑定完成，正在连接…';
+        this.sdk.connect(bound);
+      } else {
+        this.selecting = false;
+        this.status = '绑定失败';
+      }
+    });
+  }
+
+  private loadFiles(): void {
+    this.operation = this.sdk.files.list(this.mode as WaveNoteRecordMode,
+      (files: WaveNoteFile[] | undefined, error: WaveNoteError | undefined) => {
+        if (error) {
+          this.result(error);
+        } else {
+          this.fileList = files ?? [];
+        }
+      });
+  }
+
+  private download(file: WaveNoteFile, resume: boolean, deleteSource = true): void {
+    const transport =
+      this.sdk.wifi.snapshot.state === 4 ? WaveNoteTransferTransport.WIFI : WaveNoteTransferTransport.BLUETOOTH;
+    this.operation = this.sdk.files.downloadToStorage(file, transport, resume,
+      (audio: WaveNoteLocalAudio | undefined, error: WaveNoteError | undefined) => {
+        if (error) {
+          this.result(error);
+        } else if (audio) {
+          this.savedPath = audio.file;
+          this.append(`已保存完整 Ogg · 原始 ${audio.rawBytes} 字节 · Ogg ${audio.oggBytes ??
+            '未知'} 字节 · 时长 ${audio.durationMilliseconds ?? '未知'} ms`);
+        }
+      }, deleteSource);
+  }
+
+  private exportLocalAudio(file: WaveNoteFile): void {
+    this.sdk.files.findLocalAudio(this.currentSerial, file.mode, file.name, (audio, error) => {
+      if (error) {
+        this.result(error);
+      } else if (audio) {
+        void this.exportFile(audio.file,
+          file.name + '.ogg');
+      } else {
+        this.status = '尚无完整本地音频，可重新同步';
+      }
+    });
+  }
+
+  private localAudio(file: WaveNoteFile): void {
+    this.sdk.files.findLocalAudio(this.currentSerial, file.mode, file.name, (audio, error) => {
+      if (error) {
+        this.result(error);
+      } else if (audio) {
+        this.savedPath = audio.file;
+        this.append('找到已校验的本地 Ogg');
+      } else {
+        this.append('尚无完整本地音频，可下载或续传');
+      }
+    });
+  }
+
+  private deleteLocal(file: WaveNoteFile): void {
+    this.confirm('删除本地音频及断点',
+      () => this.sdk.files.deleteLocalAudio(this.currentSerial, file.mode, file.name, error => {
+        this.result(error);
+        if (!error) {
+          this.savedPath = '';
+          const index = this.syncFiles.findIndex(f => f.mode === file.mode && f.name === file.name);
+          if (index >= 0) {
+            this.syncFiles = this.syncFiles.filter((_, i) => i !== index);
+            this.syncRows = this.syncRows.filter((_, i) => i !== index);
+            this.syncReceived = this.syncReceived.filter((_, i) => i !== index);
+            this.syncCompleted = Math.max(0, this.syncCompleted - 1);
+          }
+        }
+      }));
+  }
+
+  private queryFileCount(): void {
+    this.operation = this.sdk.files.count(this.mode as WaveNoteRecordMode, (count, error) => {
+      if (error) {
+        this.result(error);
+      } else {
+        this.fileCount = String(count ?? 0);
+      }
+    });
+  }
+
+  private loadPage(): void {
+    this.operation = this.sdk.files.page(this.mode as WaveNoteRecordMode, Number(this.pageIndex), (files, error) => {
+      if (error) {
+        this.result(error);
+      } else {
+        this.fileList = files ?? [];
+      }
+    });
+  }
+
+  private configureDiagnostics(): void {
+    this.sdk.configureProductionDiagnostics(new WaveNoteDiagnosticsConfiguration(true, Number(this.diagnosticDays),
+      Number(this.diagnosticMegabytes) * 1048576), error => this.result(error));
+  }
+
+  private confirm(title: string, action: () => void): void {
+    AlertDialog.show({
+      title,
+      message: '该操作会改变设备或删除数据，请确认。',
+      primaryButton: {
+        value: '取消', action: () => {
+        }
+      },
+      secondaryButton: { value: '确认', action }
+    });
+  }
+
+  private async exportFile(path: string, name: string): Promise<void> {
+    try {
+      const view = new picker.DocumentViewPicker(getContext(this) as common.UIAbilityContext);
+      const uris = await view.save({ newFileNames: [name] });
+      if (!uris.length) {
+        return;
+      }
+      const file = await fs.open(uris[0], fs.OpenMode.READ_WRITE);
+      try {
+        await fs.copyFile(path, file.fd);
+      } finally {
+        await fs.close(file);
+      }
+      this.append('已导出文件');
+    } catch {
+      this.append('文件导出失败或已取消');
+    }
+  }
+
+  private exportDiagnostics(): void {
+    this.sdk.exportDiagnostics((path: string | undefined, error: WaveNoteError | undefined) => {
+      if (error) {
+        this.result(error);
+      } else if (path) {
+        void this.exportFile(path, 'WaveNote-diagnostics.jsonl');
+      }
+    });
+  }
+
+  private back(): void {
+    if (['mic', 'vcs', 'power', 'info', 'advanced'].includes(this.page)) {
+      this.page = 'settings';
+    } else if (this.page === 'live') {
+      this.page = 'recording';
+    } else {
+      this.page = 'home';
+    }
+  }
+
+  private showInfo(title: string, text: string): void {
+    this.infoTitle = title;
+    this.infoText = text;
+    this.page = 'info';
+  }
+
+  private saveGain(): void {
+    const value = parseGain(this.draft);
+    if (value === null) {
+      this.status = '请输入 0–255 范围内的整数。';
+      return;
+    }
+    const microphone = this.page === 'mic';
+    this.settingControl(done => {
+      if (microphone) {
+        this.sdk.deviceSettings.setMicrophoneGain(value,
+          done);
+      } else {
+        this.sdk.deviceSettings.setVibrationGain(value, done);
+      }
+    });
+  }
+
+  private openSettings(): void {
+    if (!this.ready || this.syncBusy || this.fastActive) {
+      return;
+    }
+    this.page = 'settings';
+    this.sdk.refreshDeviceInformation();
+  }
+
+  @Builder
+  private listRow(title: string, detail: string, action: () => void, enabled: boolean = true,
+    destructive: boolean = false) {
+    Column({ space: 0 }) {
+      Text(title)
+        .fontSize(16)
+        .fontColor(destructive ? '#A9262F' : '#1C252E')
+        .width('100%')
+        .padding({
+          left: 20,
+          right: 20,
+          top: 12,
+          bottom: detail ? 6 : 12
+        })
+      if (detail) {
+        Text(detail).fontSize(14).fontColor('#5A6773').width('100%').padding({ left: 20, right: 20, bottom: 14 })
+      }
+    }
+    .width('100%')
+    .constraintSize({ minHeight: 58 })
+    .backgroundColor('#FFFFFF')
+    .border({ width: { bottom: 1 }, color: '#E8ECEF' })
+    .opacity(enabled ? 1 : 0.55)
+    .enabled(enabled)
+    .onClick(action)
+  }
+
+  @Builder
+  private syncRow() {
+    Column({ space: 0 }) {
+      Text(this.syncBusy ? '停止同步' : '重新同步文件')
+        .fontSize(16)
+        .fontColor('#1C252E')
+        .width('100%')
+        .padding({
+          left: 20,
+          right: 20,
+          top: 12,
+          bottom: 6
+        })
+      Text(`已完成同步 ${this.syncCompleted}/${this.syncFiles.length} 个文件\n${this.syncMessage}`)
+        .fontSize(14)
+        .fontColor('#5A6773')
+        .width('100%')
+        .padding({ left: 20, right: 20, bottom: 14 })
+    }
+    .width('100%')
+    .constraintSize({ minHeight: 58 })
+    .backgroundColor('#FFFFFF')
+    .border({ width: { bottom: 1 }, color: '#E8ECEF' })
+    .opacity(!this.fastSwitchPending && (!this.fastActive || this.syncBusy) ? 1 : 0.55)
+    .enabled(!this.fastSwitchPending && (!this.fastActive || this.syncBusy))
+    .onClick(() => {
+      if (this.syncBusy) {
+        this.stopSync();
+      } else {
+        this.startSync();
+      }
+    })
+  }
+
+  @Builder
+  private title(text: string) {
+    Text(text)
+      .fontSize(13)
+      .fontWeight(FontWeight.Bold)
+      .fontColor('#176C83')
+      .width('100%')
+      .padding({
+        left: 20,
+        right: 20,
+        top: 26,
+        bottom: 8
+      })
+  }
+
+  @Builder
+  private note(text: string) {
+    Text(text)
+      .fontSize(13)
+      .fontColor('#5A6773')
+      .width('100%')
+      .padding({
+        left: 20,
+        right: 20,
+        top: 12,
+        bottom: 12
+      })
+  }
+}
