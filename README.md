@@ -1,54 +1,214 @@
-# Harmony 独立功能 Demo
+# WaveNote HarmonyOS SDK Demo
 
-消费entry/libs/wavenote-sdk-0.2.8.har，不引用SDK源码模块。演示默认身份初始化、扫描选择、绑定连接、设置、录音、实时流计数、可选 Ogg 落盘及托管断点复用、Note/Call文件、BLE/Wi-Fi下载/续传、取消、Ogg导出、维护及诊断导出。没有音频播放器。
+本项目展示如何在 HarmonyOS 应用中集成 WaveNote SDK，完成设备扫描、绑定、连接、录音控制、设备设置、音频文件同步和播放。本文面向应用开发者；服务端鉴权与账户归属由接入方实现。
 
-在harmony/运行：
+Demo 使用 `WaveNoteSDK 0.2.8` 候选版 HAR，面向 Note R201 / R202 Opus。可运行参考代码：[Demo 页面](entry/src/main/ets/pages/Index.ets) · [同步控制器](entry/src/main/ets/DemoSync.ts) · [身份 Provider 适配](entry/src/main/ets/HTTPIdentityProvider.ets)。
 
-~~~bash
-bash scripts/package.sh
-bash scripts/build-demo.sh debug
-bash scripts/build-demo.sh release
-~~~
+精确 API20 软件构建已验证；API12/20 运行兼容、真实身份和硬件功能仍待独立验收。已有 Mate 70 启动和扫描记录；这些记录不代表全部功能验收通过。
 
-无精确API20 SDK时默认失败；临时候选构建可显式附加--allow-newer-sdk。首次ohpm安装需要写入用户元数据。用DevEco打开Demo前，先运行对应build-demo生成当前Provider。签名由宿主配置，不提交证书。
+## 集成前提
 
-### Mate 70 本机手动运行
+- 最低 HarmonyOS 5.0.0 / API12，目标 HarmonyOS 6.0.0 / API20。
+- SDK 公共调用、Completion 和 Delegate 在 UI 主线程使用。宿主须强持有 Delegate；SDK 对 Delegate 使用弱引用。
+- 蓝牙功能需声明并在运行时请求 `ohos.permission.ACCESS_BLUETOOTH`。Wi-Fi 快传还需声明 `ohos.permission.INTERNET`、`GET_NETWORK_INFO`、`GET_WIFI_INFO` 和 `SET_WIFI_INFO`；完整权限名称及声明方式见 Demo 的 [module.json5](entry/src/main/module.json5)。
+- 将 HAR 放入应用模块的 `libs/`，并在该模块的 `oh-package.json5` 中添加：
 
-直接用DevEco打开`harmony/Demo`，选择`default`产品和Debug模式。首次使用前先构建SDK HAR及Debug Demo；构建脚本会从`build-profile.example.json5`生成缺失的本地`build-profile.json5`。在DevEco的签名配置中为`default`产品配置适用于包名和目标设备的调试证书及Profile。未签名HAP部署会报9568320（no signature file）。
+```json5
+{
+  dependencies: {
+    "@wavenote/sdk": "file:./libs/wavenote-sdk-0.2.8.har",
+    "@wavenote/audio-engine": "file:./libs/wavenote-audio-engine-1.0.0.har",
+  },
+}
+```
 
-`build-profile.json5`包含本机签名配置，已由Git忽略，请勿提交或分发；公共工程配置保存在不含签名材料的`build-profile.example.json5`。本机已配置Mate 70调试签名；更换机器或设备后须自行配置对应签名。Release应使用正式宿主签名及Release身份配置。
+在 Demo 根目录执行 `ohpm install --all`，或在 DevEco 中同步依赖。设备 SDK HAR 包含 arm64-v8a 和 x86_64 原生密码库；音频引擎 HAR 仅提供 arm64-v8a，Demo 音频播放需要 arm64 设备。使用蓝牙和 Wi-Fi 前仍须处理系统授权、蓝牙状态和选网确认；SDK 不代替宿主展示业务授权页面。
 
-## 身份
+## 运行 Demo 的开发凭据
 
-启动后自动以用户标识 `demo-user` 和当前构建的身份 Provider 初始化，之后即可扫描、选择、绑定连接；边录边传默认关闭。Debug 将设备和用户标识的 SHA-256 摘要保存在应用私有偏好中以模拟账户归属，卸载后记录消失；这不代表平台鉴权。升级自旧版内存模拟 Provider 后，需要重新选择设备绑定一次。Release 的默认 Provider 在未接入真实宿主服务时会明确失败。
+Demo 使用 `demo-user` 和 `entry/src/main/ets/BuildIdentityProvider.ets` 中的身份 Provider。构建模式不会自动替换该文件：随附的 [Debug 模板](entry/src/debug/ets/BuildIdentityProvider.ets) 在应用私有偏好中保存设备与用户标识的摘要以模拟账户归属，并非生产鉴权；[Release 模板](entry/src/release/ets/BuildIdentityProvider.ets) 在未接入真实宿主服务时会明确失败。
 
-R201无需R202材料。R202从可信开发服务取得当前设备签名及开发用户密钥后，将example-credentials.json复制为local-credentials.json并填写。用户须与页面一致，SN须精确匹配。脚本只注入被忽略的生成文件，不输出材料。不得填入生产私钥或提交本地配置。
+R201 不需要 R202 身份材料。R202 联调时，宿主须实现 Provider，从可信开发服务取得当前设备签名和开发用户密钥；用户标识须与页面一致，设备 SN 须精确匹配。[example-credentials.json](example-credentials.json) 仅说明材料字段，Demo 不会自动读取该文件或 `local-credentials.json`。请通过宿主 Provider 接入材料，不要将生产私钥写入代码、配置、日志或应用包。
 
-Release脚本只选用src/release Provider；未接入真实宿主服务时明确失败1013。HTTPIdentityProvider.ets演示绑定契约适配；宿主注入登录会话及安全HTTPS客户端，负责TLS验证、禁止重定向/缓存、响应上限及取消。R202签名/密钥通过宿主接口提供，不猜测不存在的云端端点。
+## 初始化与连接
 
-构建模式由脚本选择。在DevEco切换Debug/Release前必须重新运行对应脚本；正式分发使用脚本生成并验证的Release包，不分发Debug包。
+宿主实现并持有 `WaveNoteIdentityProvider`，使用当前登录用户的稳定标识配置 SDK。没有 Provider 时可以扫描，但绑定和连接需要 Provider。`configure` 在允许自动重连且当前用户有成功连接记录时可能恢复连接。
 
-## 操作
+```typescript
+import { common } from "@kit.AbilityKit";
+import {
+  WaveNoteSDK,
+  WaveNoteSDKConfiguration,
+  WaveNoteSDKDelegate,
+  WaveNoteIdentityProvider,
+  WaveNoteReconnectPolicy,
+  WaveNoteConnectionState,
+  WaveNoteDiscoveredDevice,
+} from "@wavenote/sdk";
 
-- 扫描时请求蓝牙权限；Wi-Fi保留系统确认，保持前台。权限拒绝/蓝牙关闭有错误提示。
-- 完成后通过系统文档选择器导出Ogg，原始断点不作为完整音频导出。
-- 日志导出从SDK取得JSONL，再保存到系统文档选择器，断连仍可使用。
-- 删除、解绑、恢复/清空、停用和关机均需确认。真机验收须另行指定手机和Note，不自动执行破坏性操作。
+// 扫描前由宿主申请蓝牙权限，并将此控制器作为页面或应用的属性持有。
+class NoteManager {
+  private sdk: WaveNoteSDK;
+  private provider: WaveNoteIdentityProvider;
+  private delegate: WaveNoteSDKDelegate = {
+    didUpdateDiscoveredDevices: (devices) => {
+      // 展示最新扫描结果，用户选择后调用 selectDevice。
+    },
+    didChangeConnectionState: (state, device) => {
+      if (state === WaveNoteConnectionState.READY) {
+        // 设备已就绪，可启用设备操作。
+      } else if (state === WaveNoteConnectionState.RECONNECTING) {
+        // 更新重连状态。
+      }
+    },
+    didReceiveError: (error) => {
+      // 使用 error.code 处理错误。
+    },
+  };
 
-实时页面勾选“接收时保存 Ogg”，须从录音开头接收；308确认并写盘完成后可导出。具名实时录音自动保存原始断点，停止录音后在文件页下载相应文件即可复用完整流或续传残缺流。失败和取消保留断点，清除缓存需二次确认。
+  constructor(context: common.Context, provider: WaveNoteIdentityProvider) {
+    this.sdk = WaveNoteSDK.getInstance(context);
+    this.provider = provider;
+  }
 
-功能核对补齐：全部强类型设置结果、设备信息/录音刷新、数量与分页、完整本地音频查找/删除、下载后删除源文件（二次确认）、R202停用/清空后解绑、设备日志开关、实时取消令牌及诊断保留策略。蓝牙关闭/无权限、绑定/解绑阶段和维护终态在界面展示。详见 ../docs/Parity-Audit.md。
+  start(userIdentifier: string): void {
+    this.sdk.delegate = this.delegate;
+    this.sdk.configure(
+      new WaveNoteSDKConfiguration(
+        userIdentifier,
+        true,
+        WaveNoteReconnectPolicy.DEFAULT,
+        this.provider,
+      ),
+    );
+    this.sdk.startScanning();
+  }
 
-同名设备文件大小变化时，继续使用“下载/续传”入口。SDK保留旧本地录音，将候选完整校验后自动替换，无需先点击删除本地音频；失败或提交前取消保留旧版本。
+  selectDevice(device: WaveNoteDiscoveredDevice): void {
+    this.sdk.bind(device, (bound, error) => {
+      if (!error && bound) this.sdk.connect(bound);
+      // 失败时按 error.code 提示用户。
+    });
+  }
+}
+```
 
-真机启动与扫描记录见 ../docs/Hardware-Mate70-2026-12-02.md。Demo增加型号和只读身份详情，以区分同末四位的R201/R202；完整序列号不写SDK日志。API26手机测试不替代API12/20运行验收。
+使用最近一次扫描回调中的设备调用 `bind`。绑定会先检查账户归属，成功后仍须显式调用 `connect`。只有连接状态为 `READY` 时才调用依赖 BLE 的设备设置、录音和文件接口。需要停止扫描时调用 `stopScanning()`，主动断开时调用 `disconnectDevice()`。
 
-首页在连接就绪后检查录音状态，并在录音停止时依次同步 Note 和 Call 文件；已有完整且大小一致的本地音频会复用，其他文件从断点续传。录音中、暂停或状态未知时不启动同步；同步可在首页停止。首页文件行可查找本地音频，系统导出仍在文件页面。首页选择 Wi-Fi 快传时，若蓝牙同步正在进行，会先等待当前操作结束或确认停止下载并保存断点，再读取文件列表并连接热点，完成后等待蓝牙恢复；停止未确认或连接中断时不会切换。播放、降噪和 OTA 暂不支持。Harmony SDK 将热点连接失败归为 wifiConnect，无法区分用户拒绝与其他连接故障；此时显示失败并等待蓝牙恢复，不自动按 Android 的拒绝场景回退同步。
+配置参数依次为用户标识、自动重连开关、重连策略、Provider、实时音频开关和文件传输自动重试开关。实时音频默认关闭。参数和接口以 HAR 包内的类型声明为准。
 
-同步控制器测试（使用已配置的 Harmony 工具链）：
+## 自动重连
 
-~~~bash
-source scripts/toolchain.sh
-"$NODE_HOME/bin/node" "$WAVENOTE_HVIGOR_DIR/hvigor/node_modules/typescript/lib/tsc.js" --target ES2020 --module commonjs --outDir /tmp/wavenote-demo-test Demo/entry/src/main/ets/{DemoSync,DemoClock,DemoPresentation}.ts
-DEMO_SYNC_BUILD=/tmp/wavenote-demo-test DEMO_TYPESCRIPT="$WAVENOTE_HVIGOR_DIR/hvigor/node_modules/typescript" "$NODE_HOME/bin/node" --test Demo/tests/*.test.cjs
-~~~
+开启自动重连后，SDK 可根据当前用户保存的成功连接记录恢复连接。策略 `NONE` 不重试，`CONSERVATIVE` 等待 30/30 秒（2 次），`DEFAULT` 等待 0/3/10 秒（3 次），`AGGRESSIVE` 在前台每 3 秒一次（最多 5 次）。宿主应在前后台切换时调用 `setForeground`，并根据连接状态更新界面，不要在错误回调中自行循环连接。
+
+用户主动重试可调用 `reconnectLastDevice()`。重连不会重放录音、删除或维护等业务操作。用户登出或切换会话时调用 `clearConfiguration()`，再取消宿主网络请求并清理宿主的安全缓存。
+
+## 导出 SDK 生产日志
+
+生产诊断与 `openLog` 独立。先完成 SDK 配置，再通过 `setProductionDiagnosticsEnabled(true)` 启用；可用 `configureProductionDiagnostics` 调整保留策略，默认最多 7 天、2 MiB。`exportDiagnostics` 返回应用私有 JSONL 路径，断连后仍可使用；导出文件由宿主管理，SDK 不上传。Demo 通过系统文档选择器保存日志。
+
+## 设备设置与录音
+
+连接就绪后可查询设置或控制录音。设置接口对可回读的设置会在回读一致后完成；录音操作应先检查或刷新录音状态，非法状态会被本地拒绝。
+
+```typescript
+import { WaveNoteSDK, WaveNoteSetting } from "@wavenote/sdk";
+
+function refreshDevice(sdk: WaveNoteSDK): void {
+  sdk.deviceSettings.query(WaveNoteSetting.BATTERY, (snapshot, error) => {
+    if (!error && snapshot) {
+      // 使用查询结果更新界面。
+    }
+  });
+  sdk.recording.refresh((snapshot, error) => {
+    // 根据最新状态决定是否允许开始、暂停、恢复或停止。
+  });
+}
+
+function startRecording(sdk: WaveNoteSDK): void {
+  sdk.recording.start((error) => {
+    if (error) {
+      // 按 error.code 提示用户。
+    }
+  });
+}
+```
+
+`sdk.recording.delegate` 可接收状态更新；设置还支持麦克风增益、振动、自动关机、码率、质量和 USB 开关。未知电量为 `-1`，其他未知字段可能为 `undefined` 或 `UNKNOWN`，不要当作有效设备状态。
+
+## 文件同步与实时音频
+
+设备空闲且连接就绪后，使用 `count`、`page` 或 `list` 查询 Note / Call 文件。托管下载由 SDK 管理当前用户的本地音频；成功回调返回完整的私有 Ogg 文件。
+
+```typescript
+import {
+  WaveNoteSDK,
+  WaveNoteFile,
+  WaveNoteOperation,
+  WaveNoteRecordMode,
+  WaveNoteTransferTransport,
+} from "@wavenote/sdk";
+
+function loadFiles(sdk: WaveNoteSDK): void {
+  sdk.files.page(WaveNoteRecordMode.NOTE, 0, (files, error) => {
+    if (!error && files) {
+      // 展示文件；由用户选择后传入 downloadFile。
+    }
+  });
+}
+
+function downloadFile(
+  sdk: WaveNoteSDK,
+  selectedFile: WaveNoteFile,
+): WaveNoteOperation {
+  return sdk.files.downloadToStorage(
+    selectedFile,
+    WaveNoteTransferTransport.BLUETOOTH,
+    true,
+    (audio, error) => {
+      if (!error && audio) {
+        // audio.file 是已完成的应用私有 Ogg 路径。
+      }
+    },
+  );
+}
+// 宿主持有返回的操作；用户需要取消时调用 operation.cancel()，并等待最终回调。
+```
+
+`resume=true` 在没有断点时从头下载；已有断点会校验身份和文件信息后续传。失败或取消保留断点，不应将不完整文件当作音频导出。`findLocalAudio`、`deleteLocalAudio` 和 `clearLocalAudio` 用于管理本地缓存；删除设备源文件需要明确的用户操作。
+
+Demo 首页连接就绪后会在录音停止时依次同步 Note 和 Call 文件；完整且大小一致的本地音频会复用，其余从断点续传；自动同步保留设备源文件。首页列表以设备当前文件为准，不枚举设备上已删除的本地历史音频。选择 Wi-Fi 快传时，Demo 先等待当前操作结束或确认停止下载并保存断点，再连接热点；退出后等待 BLE 恢复。
+
+Wi-Fi 快传需先完成系统选网和 TCP 连接，再使用 `WaveNoteTransferTransport.WIFI`；退出后等待 BLE 恢复。Harmony 当前将热点连接失败统一归为 `wifiConnect`，不能区分用户拒绝和其他连接故障。
+
+配置中开启实时音频后，可通过 `sdk.liveAudio` 接收带位置的 Opus 数据，或选择从录音开头保存为 Ogg。数据回调不保证是完整 Opus 包；SDK 不负责解码或播放。落盘成功须等待流结束确认及文件提交。下载完成后才可将生成的 Ogg 文件用于导出。
+
+## 解绑与退出登录
+
+用户请求解绑时调用 `unbindCurrentDevice` 并处理结果；支持 `eraseDeviceFiles` 重载。R202 会先执行相应设备停用或清空并回读，再调用 Provider 解绑；R201 保持云端解绑。普通维护操作不会隐式解除账户绑定。清空和解绑等操作应先让用户确认。
+
+## 服务端与 `WaveNoteIdentityProvider`
+
+Provider 是 SDK 与接入方账户服务之间的适配层。每次调用必须恰好完成一次；SDK 会忽略重复或过期结果，身份流程总期限为 10 秒。宿主负责登录授权、网络请求和安全存储。
+
+| 方法                   | 职责                                                           |
+| ---------------------- | -------------------------------------------------------------- |
+| `checkOwnership`       | 校验设备归属，返回 `UNBOUND`、`CURRENT_USER` 或 `ANOTHER_USER` |
+| `bind` / `unbind`      | 经用户授权后维护设备与账户的绑定关系                           |
+| `fetchDeviceSignature` | 为 R202 当前连接从可信服务获取设备签名                         |
+| `fetchUserKeyPair`     | 提供当前用户稳定且匹配的 RSA-2048 用户密钥对                   |
+
+服务端应基于当前登录会话鉴权，不以客户端传入的用户标识代替授权；绑定和解绑应具备幂等保护。R202 每次连接都需要取得签名及用户密钥。用户公钥为 X.509 SPKI DER 的 Base64，私钥为 PKCS#8 DER 的 Base64。生产云端私钥不得打包到应用；签名、私钥、登录凭据及原始身份数据不得写入日志或仓库。[HTTPIdentityProvider.ets](entry/src/main/ets/HTTPIdentityProvider.ets) 展示绑定契约适配：宿主须提供登录会话与安全 HTTPS 客户端，负责 TLS 验证、禁止重定向和缓存、限制响应大小及取消请求；R202 签名和密钥由宿主接口提供。
+
+## 蓝牙固件升级与本地音频处理
+
+当前 Harmony 设备 SDK 不提供蓝牙固件升级入口。Demo 另行集成音频引擎 HAR：已同步的完整 Ogg 可播放、拖动进度、前后跳转 15 秒，并可选择关闭、轻度、均衡或强力降噪。降噪音频可通过系统文档选择器导出为 WAV，原始录音不变；原始 Ogg 导出仍可使用。不要将文件传输完成当作固件升级成功。
+
+## 构建与运行 Demo
+
+1. 安装支持 HarmonyOS 6.0.0 / API20 的 DevEco Studio，并用 DevEco 打开本 Demo 目录。确认 `entry/libs/wavenote-sdk-0.2.8.har` 和 `entry/libs/wavenote-audio-engine-1.0.0.har` 已放入 Demo，依赖声明见 [entry/oh-package.json5](entry/oh-package.json5)。
+2. 如果根目录没有 `build-profile.json5`，将 [build-profile.example.json5](build-profile.example.json5) 复制为 `build-profile.json5`。在 DevEco 中选择 `default` 产品及 Debug 模式，配置适用于目标包名和设备的调试证书与 Profile。
+3. 检查 [BuildIdentityProvider.ets](entry/src/main/ets/BuildIdentityProvider.ets) 的实际内容：页面直接引用此文件，切换 Debug / Release 不会自动切换 Provider。需要本地模拟时，可将 [Debug 模板](entry/src/debug/ets/BuildIdentityProvider.ets) 复制到此路径；R202 的签名和用户密钥仍须由宿主 Provider 获取。Release 构建前必须将此文件替换为真实身份服务实现，并检查不含开发凭据；[Release 模板](entry/src/release/ets/BuildIdentityProvider.ets) 仅提供明确失败的占位实现。不要将含凭据的文件随 Demo 分发。
+4. 在 DevEco 中同步依赖，连接设备后构建并运行。启动后授予蓝牙权限，扫描并选择设备，绑定成功后连接。Wi-Fi 快传按系统提示完成选网。
+
+本地签名配置和证书不得提交或分发。Release 需使用正式宿主签名并接入真实身份服务；未签名 HAP 不能直接部署。构建输出位于 `entry/build/default/outputs/default/`。真机功能须在目标设备上单独验收。

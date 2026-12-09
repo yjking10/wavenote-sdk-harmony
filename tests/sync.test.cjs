@@ -90,3 +90,25 @@ test('切换等待中连接中断时忽略迟到的停止回调', () => {
   const sync=new DemoSync({recording:cb=>cb(1,null),list:(mode,cb)=>cb(mode===1?[{name:'a',size:10,mode}]:[],null),find:(_,cb)=>cb(null,null),download:(_file,cb)=>{complete=cb;return ()=>{};},changed:()=>{},finished:()=>{}});
   sync.start();sync.stopForSwitch(()=>calls++);sync.stop();complete(null,true);assert.equal(calls,0);
 });
+
+test('同名 Note 与 Call 分别查询缓存，只有缺失的一项下载', () => {
+  const found = []; const downloaded = []; const completed = [];
+  new DemoSync({ recording: cb => cb(1, null), list: (mode, cb) => cb([{name:'same.vrc',size:10,mode}], null),
+    find: (file, cb) => { found.push(file.mode); cb(file.mode === 1 ? 10 : null, null); },
+    download: (file, cb) => { downloaded.push(file.mode); cb(null); return () => {}; },
+    row: (file, status) => { if (status === '同步完成') completed.push(file.mode); },
+    changed: () => {}, finished: () => {} }).start();
+  assert.deepEqual(found, [1, 2]); assert.deepEqual(downloaded, [2]); assert.deepEqual(completed, [1, 2]);
+});
+
+test('首页同步与普通下载保留设备源文件，只有明确操作才请求删除', () => {
+  const fs = require('node:fs');
+  const src = fs.readFileSync('harmony/Demo/entry/src/main/ets/pages/Index.ets', 'utf8');
+  assert.match(src, /Button\('下载'\)\.onClick\(\(\) => this\.download\(file, false, false\)\)/);
+  assert.match(src, /Button\('续传'\)\.onClick\(\(\) => this\.download\(file, true, false\)\)/);
+  assert.match(src, /this\.download\(file, false, true\)/);
+  const start = src.indexOf('const op = this.sdk.files.downloadToStorage(item, this.syncTransport');
+  const end = src.indexOf('this.syncOperation = op;', start);
+  assert.ok(start >= 0 && end > start);
+  assert.match(src.slice(start, end), /\}, false\);/);
+});

@@ -36,6 +36,8 @@ import {
   WaveNoteMaintenance,
   WaveNoteDiagnosticsConfiguration
 } from '@wavenote/sdk';
+import { NoiseSuppressionLevel, PlaybackState, PlayerEvent, WaveNoteAudioPlayer, WaveNoteAudioDenoiser } from '@wavenote/audio-engine';
+import { playbackFraction, playbackTarget } from '../DemoPlayerState';
 import { BuildIdentityProvider, IDENTITY_LABEL } from '../BuildIdentityProvider';
 import { DemoSync, SyncAdapter, SyncFile } from '../DemoSync';
 import { DemoRecordingClock } from '../DemoClock';
@@ -88,6 +90,18 @@ struct Index {
   @State private debugLogEnabled: boolean = true;
   @State private savedPath: string = '';
   @State private currentSerial: string = '';
+  @State private playerName: string = '';
+  @State private playerMessage: string = '';
+  @State private playerPosition: number = 0;
+  @State private playerDuration: number = 0;
+  @State private playerPreparing: boolean = false;
+  @State private playerPlaying: boolean = false;
+  @State private playerExporting: boolean = false;
+  @State private playerExportProgress: number = 0;
+  @State private playerNoise: NoiseSuppressionLevel = NoiseSuppressionLevel.BALANCED;
+  private playerPath: string = '';
+  private player: WaveNoteAudioPlayer | undefined;
+  private playerGeneration: number = 0;
   private sdkDelegate: WaveNoteSDKDelegate = {
     didUpdateBluetoothState: (state): void => {
       this.bluetoothStatus = ['未知', '无权限', '不支持', '蓝牙关闭', '蓝牙开启', '重置中'][state] ?? '未知';
@@ -119,6 +133,7 @@ struct Index {
       } else if (!this.ready && wasReady) {
         this.session++;
         this.stopSync();
+        this.closePlayer();
         this.recordingBusy = false;
         this.settingBusy = false;
         this.settingsSnapshot = new WaveNoteSettingsSnapshot();
@@ -228,6 +243,10 @@ struct Index {
       this.recordingCode = snapshot.state;
       this.recordingState = ['未知', '停止', '录音中', '暂停'][snapshot.state];
       this.recordingFile = snapshot.fileName ?? '未知';
+      if (snapshot.state === 2 || snapshot.state === 3) {
+        this.closePlayer();
+        if (this.page === 'player') this.page = 'home';
+      }
       if (snapshot.state !== 1 && this.syncBusy) {
         this.stopSync();
       }
@@ -286,6 +305,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.closePlayer();
     if (this.clockTimer >= 0) {
       clearInterval(this.clockTimer);
     }
@@ -320,7 +340,7 @@ struct Index {
             .onClick(() => this.back())
         }
         Text(this.page === 'home' ? (this.ready && this.currentSerial ? this.currentSerial : 'WaveNote') :
-          this.page === 'settings' ? '设备设置' : this.page === 'recording' ? '当前录音' :
+          this.page === 'player' ? '播放器' : this.page === 'settings' ? '设备设置' : this.page === 'recording' ? '当前录音' :
             this.page === 'files' ? '设备文件' : this.page === 'mic' ? '麦克风增益' :
               this.page === 'vcs' ? '振动传感器增益' : this.page === 'power' ? '自动关机' :
                 this.page === 'info' ? this.infoTitle :
@@ -421,10 +441,12 @@ struct Index {
                     }.layoutWeight(1).alignItems(HorizontalAlign.Start)
 
                     if (this.syncRows[index] === '同步完成') {
-                      Button('导出')
-                        .type(ButtonType.Normal)
-                        .enabled(!this.syncBusy)
-                        .onClick(() => this.exportLocalAudio(file))
+                      Column() {
+                        Button('播放').type(ButtonType.Normal).enabled(!this.syncBusy)
+                          .onClick(() => this.openPlayer(file))
+                        Button('导出').type(ButtonType.Normal).enabled(!this.syncBusy)
+                          .onClick(() => this.exportLocalAudio(file))
+                      }
                     } else {
                       Progress({
                         value: transferPercent(this.syncReceived[index] ?? 0, file.size),
@@ -618,6 +640,41 @@ struct Index {
           if (this.page === 'info') {
             this.note(this.infoText)
           }
+          if (this.page === 'player') {
+            this.title(this.playerName)
+            this.note('实时播放可选择降噪等级；导出会在后台生成降噪 WAV，原始录音不会被修改。')
+            Slider({ value: playbackFraction(this.playerPosition, this.playerDuration) * 1000, min: 0, max: 1000 })
+              .enabled(!this.playerPreparing && this.playerDuration > 0)
+              .onChange((value: number, mode: SliderChangeMode) => {
+                if (mode === SliderChangeMode.End) this.seekPlayer(this.playerDuration * value / 1000);
+              }).padding({ left: 20, right: 20, top: 16 })
+            Row() {
+              Text(DemoRecordingClock.text(Math.floor(this.playerPosition / 1000))).fontSize(14).fontColor('#5A6773').layoutWeight(1)
+              Text(DemoRecordingClock.text(Math.floor(this.playerDuration / 1000))).fontSize(14).fontColor('#5A6773')
+            }.width('100%').padding({ left: 20, right: 20 })
+            Row({ space: 8 }) {
+              Button('后退 15 秒').enabled(!this.playerPreparing).onClick(() => this.seekPlayer(this.playerPosition - 15000))
+              Button(this.playerPlaying ? '暂停' : '播放').enabled(!this.playerPreparing && !this.playerExporting)
+                .onClick(() => this.togglePlayer())
+              Button('前进 15 秒').enabled(!this.playerPreparing).onClick(() => this.seekPlayer(this.playerPosition + 15000))
+            }.width('100%').justifyContent(FlexAlign.Center).padding({ top: 12, bottom: 12 })
+            this.title('降噪等级')
+            Row({ space: 4 }) {
+              this.noiseButton('关闭', NoiseSuppressionLevel.OFF)
+              this.noiseButton('轻度', NoiseSuppressionLevel.LIGHT)
+              this.noiseButton('均衡', NoiseSuppressionLevel.BALANCED)
+              this.noiseButton('强力', NoiseSuppressionLevel.STRONG)
+            }.width('100%').justifyContent(FlexAlign.Center)
+            Button(this.playerExporting ? '正在导出降噪音频…' : '导出降噪 WAV')
+              .enabled(!this.playerPreparing && !this.playerExporting && this.playerNoise !== NoiseSuppressionLevel.OFF)
+              .width('90%').margin({ top: 12 }).onClick(() => { void this.exportDenoised(); })
+            if (this.playerExporting) {
+              Progress({ value: this.playerExportProgress * 100, total: 100, type: ProgressType.Linear })
+                .width('90%').color('#176C83')
+            }
+            Text(this.playerMessage).fontSize(13).fontColor('#5A6773').width('100%')
+              .padding({ left: 20, right: 20, top: 12, bottom: 12 })
+          }
           if (this.page === 'recording') {
             this.title('当前录音')
             this.listRow('状态', this.recordingState, () => {
@@ -765,8 +822,8 @@ struct Index {
                 Text(file.name).fontSize(16).width('100%');
                 Text(`${file.size} 字节 · ${this.transferState}`).fontSize(13).fontColor('#738087').width('100%')
                 Row({ space: 8 }) {
-                  Button('下载').onClick(() => this.download(file, false,true));
-                  Button('续传').onClick(() => this.download(file, true, true));
+                  Button('下载').onClick(() => this.download(file, false, false));
+                  Button('续传').onClick(() => this.download(file, true, false));
                   Button('删除设备文件')
                     .onClick(() => this.confirm('删除设备文件', () => this.sdk.files.delete(file, e => {
                       this.result(e);
@@ -933,7 +990,7 @@ struct Index {
             done(error ? `同步失败 ${error.code} · ${error.operation}` : audio ? null : '下载未交付完整音频',
               !!audio || error?.code === 1017);
           }, 0);
-        }, true);
+        }, false);
         this.syncOperation = op;
         return () => op.cancel();
       },
@@ -1248,7 +1305,7 @@ struct Index {
       });
   }
 
-  private download(file: WaveNoteFile, resume: boolean, deleteSource = true): void {
+  private download(file: WaveNoteFile, resume: boolean, deleteSource = false): void {
     const transport =
       this.sdk.wifi.snapshot.state === 4 ? WaveNoteTransferTransport.WIFI : WaveNoteTransferTransport.BLUETOOTH;
     this.operation = this.sdk.files.downloadToStorage(file, transport, resume,
@@ -1343,6 +1400,128 @@ struct Index {
     });
   }
 
+  @Builder
+  private noiseButton(title: string, level: NoiseSuppressionLevel) {
+    Button(title).type(ButtonType.Normal)
+      .backgroundColor(this.playerNoise === level ? '#176C83' : '#E7E7E7')
+      .fontColor(this.playerNoise === level ? '#FFFFFF' : '#1C252E')
+      .enabled(!this.playerPreparing && !this.playerExporting)
+      .onClick(() => { void this.setPlayerNoise(level); })
+  }
+
+  private closePlayer(): void {
+    this.playerGeneration++;
+    this.player?.close();
+    this.player = undefined;
+    this.playerPath = '';
+    this.playerPlaying = false;
+    this.playerPreparing = false;
+    this.playerExporting = false;
+  }
+
+  private openPlayer(file: WaveNoteFile): void {
+    this.closePlayer();
+    const generation = this.playerGeneration;
+    this.sdk.files.findLocalAudio(this.currentSerial, file.mode, file.name, (audio, error) => {
+      if (generation !== this.playerGeneration) return;
+      if (error || !audio) { this.status = '本地音频不存在，请重新同步。'; return; }
+      this.playerName = file.name;
+      this.playerPath = audio.file;
+      this.playerPosition = 0;
+      this.playerDuration = audio.durationMilliseconds ?? 0;
+      this.playerPreparing = true;
+      this.playerMessage = '正在准备播放…';
+      this.page = 'player';
+      const player = new WaveNoteAudioPlayer(getContext(this) as common.UIAbilityContext);
+      this.player = player;
+      player.onEvent((event: PlayerEvent) => {
+        if (generation !== this.playerGeneration) return;
+        if (event.type === 'stateChanged') {
+          this.playerPlaying = event.state === PlaybackState.PLAYING;
+          if (event.state === PlaybackState.FAILED) this.playerMessage = '音频播放失败。';
+        } else if (event.type === 'position') {
+          this.playerPosition = event.positionMilliseconds;
+          this.playerDuration = event.durationMilliseconds;
+        } else if (event.type === 'completed') this.playerMessage = '播放完成';
+        else if (event.type === 'interrupted' || event.type === 'preemptedByAnotherPlayer') this.playerMessage = '播放已被系统中断';
+        else if (event.type === 'noiseSuppressionPreparing') this.playerMessage = '正在应用降噪…';
+        else if (event.type === 'noiseSuppressionReady') this.playerMessage = '降噪已启用';
+        else if (event.type === 'noiseSuppressionBypassed') this.playerMessage = '当前音频暂不支持降噪，将按原音播放。';
+        else if (event.type === 'noiseSuppressionRecovered') this.playerMessage = '降噪已恢复';
+        else if (event.type === 'fatalError') this.playerMessage = '播放器发生错误，请重新打开该音频。';
+      });
+      void this.preparePlayer(player, audio.file, generation);
+    });
+  }
+
+  private async preparePlayer(player: WaveNoteAudioPlayer, path: string, generation: number): Promise<void> {
+    try {
+      await player.prepare(path);
+      if (generation !== this.playerGeneration) return;
+      await player.setNoiseSuppressionLevel(this.playerNoise);
+      if (generation === this.playerGeneration) this.playerMessage = '准备就绪';
+    } catch (error) {
+      if (generation === this.playerGeneration) this.playerMessage = '无法准备此音频，请检查文件完整性或剩余空间。';
+    } finally {
+      if (generation === this.playerGeneration) this.playerPreparing = false;
+    }
+  }
+
+  private async togglePlayer(): Promise<void> {
+    const player = this.player;
+    const generation = this.playerGeneration;
+    if (!player || this.playerPreparing || this.playerExporting) return;
+    try { if (this.playerPlaying) await player.pause(); else await player.play(); }
+    catch (error) { if (generation === this.playerGeneration) this.playerMessage = '无法开始播放，请重新打开该音频。'; }
+  }
+
+  private async seekPlayer(position: number): Promise<void> {
+    const player = this.player;
+    const generation = this.playerGeneration;
+    if (!player || this.playerPreparing || this.playerDuration <= 0) return;
+    const target = playbackTarget(position, this.playerDuration);
+    try { await player.seek(target); if (generation === this.playerGeneration) this.playerPosition = target; }
+    catch (error) { if (generation === this.playerGeneration) this.playerMessage = '无法跳转播放位置。'; }
+  }
+
+  private async setPlayerNoise(level: NoiseSuppressionLevel): Promise<void> {
+    const player = this.player;
+    const generation = this.playerGeneration;
+    if (!player || this.playerExporting) return;
+    try { await player.setNoiseSuppressionLevel(level); if (generation === this.playerGeneration) this.playerNoise = level; }
+    catch (error) { if (generation === this.playerGeneration) this.playerMessage = '无法切换降噪等级。'; }
+  }
+
+  private async exportDenoised(): Promise<void> {
+    if (!this.playerPath || this.playerExporting || this.playerNoise === NoiseSuppressionLevel.OFF) return;
+    const generation = this.playerGeneration;
+    const context = getContext(this) as common.UIAbilityContext;
+    const source = this.playerPath;
+    const level = this.playerNoise;
+    let output = '';
+    this.playerExporting = true;
+    try {
+      const name = this.playerName.replace(/\.[^.]*$/, '') + '-denoised.wav';
+      const uris = await new picker.DocumentViewPicker(context).save({ newFileNames: [name] });
+      if (!uris.length || generation !== this.playerGeneration) return;
+      this.playerExportProgress = 0;
+      this.playerMessage = '正在导出降噪音频…';
+      output = `${context.cacheDir}/denoised-${Date.now()}-${Math.floor(Math.random() * 1000000)}.wav`;
+      await new WaveNoteAudioDenoiser(context).denoise(source, output, level, (value: number) => {
+        if (generation === this.playerGeneration) this.playerExportProgress = Math.max(0, Math.min(1, value));
+      });
+      if (generation !== this.playerGeneration) return;
+      const file = await fs.open(uris[0], fs.OpenMode.READ_WRITE);
+      try { await fs.copyFile(output, file.fd); } finally { await fs.close(file); }
+      if (generation === this.playerGeneration) this.playerMessage = '降噪音频已导出为 WAV。';
+    } catch (error) {
+      if (generation === this.playerGeneration) this.playerMessage = '导出失败，请检查文件完整性和目标位置后重试。';
+    } finally {
+      if (output) { try { await fs.unlink(output); } catch (error) { console.error('清理降噪临时文件失败'); } }
+      if (generation === this.playerGeneration) this.playerExporting = false;
+    }
+  }
+
   private async exportFile(path: string, name: string): Promise<void> {
     try {
       const view = new picker.DocumentViewPicker(getContext(this) as common.UIAbilityContext);
@@ -1373,6 +1552,7 @@ struct Index {
   }
 
   private back(): void {
+    if (this.page === 'player') this.closePlayer();
     if (['mic', 'vcs', 'power', 'info', 'advanced'].includes(this.page)) {
       this.page = 'settings';
     } else if (this.page === 'live') {
