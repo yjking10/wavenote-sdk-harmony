@@ -357,9 +357,12 @@ struct Index {
         if (this.page === 'home') {
           Button('导出日志')
             .type(ButtonType.Normal)
-            .backgroundColor('#E7E7E7')
-            .fontColor('#1C252E')
+            .backgroundColor('#EDF4F5')
+            .fontColor('#176C83')
             .fontSize(14)
+            .borderRadius(8)
+            .height(40)
+            .padding({ left: 14, right: 14 })
             .onClick(() => this.exportDiagnostics())
         }
       }
@@ -386,17 +389,12 @@ struct Index {
             },!this.selecting && !this.ready && this.status !== '扫描中')
             this.listRow('蓝牙：' + this.bluetoothStatus, '', () => {
             })
-            Text(this.status)
-              .fontSize(13)
-              .fontColor('#5A6773')
-              .width('100%')
-              .padding({
-                left: 20,
-                right: 20,
-                top: 12,
-                bottom: 12
-              })
-            this.note(IDENTITY_LABEL)
+            Row({ space: 8 }) {
+              Circle().width(7).height(7).fill(this.ready ? '#176C83' : '#95A2AB')
+              Text(this.status).fontSize(13).fontColor('#5A6773').layoutWeight(1)
+            }.width('100%').padding({ left: 20, right: 20, top: 12, bottom: 4 })
+            Text(IDENTITY_LABEL).fontSize(12).fontColor('#738087').width('100%')
+              .padding({ left: 35, right: 20, bottom: 12 })
             if (this.status === '扫描中') {
               this.listRow('停止扫描', '', () => this.sdk.stopScanning())
             }
@@ -430,7 +428,8 @@ struct Index {
                 ForEach(this.syncFiles, (file: WaveNoteFile, index: number) => {
                   Row({ space: 12 }) {
                     Column({ space: 4 }) {
-                      Text(file.name).fontSize(16).fontColor('#1C252E').width('100%')
+                      Text(file.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor('#1C252E')
+                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
                       Text(`${file.mode === 1 ? 'Note' : 'Call'} · ${this.syncRows[index] ??
                         '等待同步'} · ${transferPercent(this.syncReceived[index] ?? 0, file.size)}%${
                         this.syncBusy && this.activeFile === `${file.mode}:${file.name}` ?
@@ -441,11 +440,13 @@ struct Index {
                     }.layoutWeight(1).alignItems(HorizontalAlign.Start)
 
                     if (this.syncRows[index] === '同步完成') {
-                      Column() {
-                        Button('播放').type(ButtonType.Normal).enabled(!this.syncBusy)
-                          .onClick(() => this.openPlayer(file))
-                        Button('导出').type(ButtonType.Normal).enabled(!this.syncBusy)
-                          .onClick(() => this.exportLocalAudio(file))
+                      Column({ space: 4 }) {
+                        Button('播放').type(ButtonType.Normal).fontSize(14).fontColor('#FFFFFF')
+                          .backgroundColor('#176C83').borderRadius(8).width(64).height(36)
+                          .enabled(!this.syncBusy).onClick(() => this.openPlayer(file))
+                        Button('导出').type(ButtonType.Normal).fontSize(14).fontColor('#176C83')
+                          .backgroundColor('#EDF4F5').borderRadius(8).width(64).height(36)
+                          .enabled(!this.syncBusy).onClick(() => this.exportLocalAudio(file))
                       }
                     } else {
                       Progress({
@@ -471,6 +472,10 @@ struct Index {
                     }
                   }))
                 }, (file: WaveNoteFile) => `${file.mode}:${file.name}`)
+                if (!this.syncBusy && this.syncFiles.length === 0 && this.syncMessage.startsWith('同步完成')) {
+                  Text('暂无录音文件').fontSize(14).fontColor('#738087').width('100%')
+                    .backgroundColor('#FFFFFF').padding({ left: 20, right: 20, top: 18, bottom: 18 })
+                }
                 this.note(
                   '音频仅保存在本机。长按已完成文件可删除本地音频；停止同步会保留断点，如设备未确认停止，需重新连接。')
               }
