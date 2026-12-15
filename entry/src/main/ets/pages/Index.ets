@@ -343,6 +343,7 @@ struct Index {
           this.page === 'player' ? '播放器' : this.page === 'settings' ? '设备设置' : this.page === 'recording' ? '当前录音' :
             this.page === 'files' ? '设备文件' : this.page === 'mic' ? '麦克风增益' :
               this.page === 'vcs' ? '振动传感器增益' : this.page === 'power' ? '自动关机' :
+                this.page === 'recordingDuration' ? '录音文件时长' :
                 this.page === 'info' ? this.infoTitle :
                   this.page === 'advanced' ? '高级工具' : this.page === 'live' ? '实时音频' : '维护与诊断')
           .fontSize(this.page === 'home' && this.ready ? 14 : 20)
@@ -546,6 +547,9 @@ struct Index {
 
             this.note('开启后允许通过 USB 访问设备内容。此状态不表示线缆是否连接。')
             this.title('高级录音设置')
+            this.listRow('录音文件时长', '1–5 小时', () => {
+              this.page = 'recordingDuration';
+            }, !this.settingBusy)
             this.listRow('麦克风增益', String(this.settingsSnapshot.microphoneGain ?? '未知'), () => {
               this.draft = this.settingsSnapshot.microphoneGain?.toString() ?? '';
               this.page = 'mic';
@@ -641,6 +645,17 @@ struct Index {
               () => this.confirm('立即关机', () => this.settingControl(done => {
                 this.sdk.maintenance.shutdown(done)
               })), !this.settingBusy, true)
+          }
+          if (this.page === 'recordingDuration') {
+            this.note('达到所选时长后，设备创建新文件并继续录音。')
+            ForEach([1, 2, 3, 4, 5], (hours: number) => {
+              this.listRow(`${hours} 小时`, hours === 5 ? '设备默认' : '', () => {
+                this.settingControl(done => {
+                  this.sdk.deviceSettings.setMaximumRecordingDuration(hours, done)
+                }, `录音文件时长已设为 ${hours} 小时`)
+              }, !this.settingBusy)
+            }, (hours: number) => String(hours))
+            this.note(this.status)
           }
           if (this.page === 'info') {
             this.note(this.infoText)
@@ -929,23 +944,29 @@ struct Index {
   private setupSync(): void {
     const adapter: SyncAdapter = {
       recording: (done): void => {
+        this.traceFast('recording', `active=${this.fastActive}`);
         this.syncOperation = this.sdk.recording.refresh((value, error) => {
+          this.traceFast('recordingComplete', `state=${value?.state ?? 0} code=${error?.code ?? 0}`);
           setTimeout(
             () => done(value?.state ?? 0, error ? `录音状态查询失败 ${error.code} · ${error.operation}` : null), 0)
         });
       },
       list: (mode, done): void => {
+        this.traceFast('list', `mode=${mode}`);
         this.syncOperation = this.sdk.files.list(mode as WaveNoteRecordMode, (files, error) => {
+          this.traceFast('listComplete', `mode=${mode} count=${files?.length ?? 0} code=${error?.code ?? 0}`);
           setTimeout(() => done(files ?? null, error ? `文件列表失败 ${error.code} · ${error.operation}` : null), 0)
         });
       },
       prepare: (done): void => {
+        this.traceFast('prepare', `active=${this.fastActive}`);
         if (!this.fastActive) {
           done(null);
           return;
         }
         this.syncMessage = '正在开启 Wi-Fi 快传…';
         this.syncOperation = this.sdk.wifi.startFastTransfer(error => {
+          this.traceFast('prepareComplete', `code=${error?.code ?? 0}`);
           this.syncOperation = undefined;
           if (!this.fastActive) {
             return;
@@ -997,7 +1018,10 @@ struct Index {
           }, 0);
         }, false);
         this.syncOperation = op;
-        return () => op.cancel();
+        return () => {
+          this.traceFast('cancelDownload', `operationId=${op.identifier}`);
+          op.cancel();
+        };
       },
       row: (file, status): void => {
         const index = this.syncFiles.findIndex(f => f.mode === file.mode && f.name === file.name);
@@ -1104,6 +1128,7 @@ struct Index {
   }
 
   private toggleFast(): void {
+    this.traceFast('click', `pending=${this.fastSwitchPending} active=${this.fastActive} syncBusy=${this.syncBusy} ready=${this.ready}`);
     if (this.fastSwitchPending) {
       return;
     }
@@ -1129,6 +1154,7 @@ struct Index {
       this.fastSwitchPending = true;
       this.wifiState = '正在保存当前下载断点，随后切换 Wi-Fi 快传…';
       this.sync.stopForSwitch(safe => {
+        this.traceFast('stopConfirmed', `safe=${safe} ready=${this.ready} sameSession=${this.session === session}`);
         setTimeout(() => {
           if (!this.fastSwitchPending) return;
           this.fastSwitchPending = false;
@@ -1145,7 +1171,12 @@ struct Index {
     this.fastCancelling = false;
     this.syncTransport = WaveNoteTransferTransport.WIFI;
     this.wifiState = '正在检查录音状态和文件列表…';
+    this.traceFast('startSync');
     this.startSync();
+  }
+
+  private traceFast(stage: string, details: string = ''): void {
+    if (this.debugLogEnabled) this.appendSDKLog(`WaveNote fastTransfer stage=${stage}${details ? ' ' + details : ''}`);
   }
 
   private scheduleSync(): void {
@@ -1170,12 +1201,14 @@ struct Index {
   }
 
   private stopSync(): void {
+    this.traceFast('stopSync', `pending=${this.fastSwitchPending} active=${this.fastActive} syncBusy=${this.syncBusy}`);
     this.fastSwitchPending = false;
     if (this.syncTimer >= 0) {
       clearTimeout(this.syncTimer);
       this.syncTimer = -1;
     }
     const operation = this.syncOperation;
+    this.traceFast('cancelSyncOperation', `operationId=${operation?.identifier ?? 'none'}`);
     operation?.cancel();
     this.sync?.stop();
     this.syncOperation = undefined;
@@ -1207,16 +1240,18 @@ struct Index {
     }
   }
 
-  private settingControl(action: (done: (error: WaveNoteError | undefined) => void) => void): void {
+  private settingControl(action: (done: (error: WaveNoteError | undefined) => void) => void,
+    confirmation?: string): void {
     if (!this.ready || this.syncBusy || this.fastActive || this.settingBusy) {
       return;
     }
     this.settingBusy = true;
+    if (confirmation !== undefined) this.status = '正在保存，等待设备确认…';
     const session = this.session;
     action(error => {
       if (this.session === session) {
         this.settingBusy = false;
-        this.result(error);
+        this.result(error, confirmation);
       }
     });
   }
@@ -1230,8 +1265,8 @@ struct Index {
     this.append(message);
   }
 
-  private result(error: WaveNoteError | undefined): void {
-    this.status = error ? `操作未完成 ${error.code} · ${error.operation}` : '已保存并确认设备状态';
+  private result(error: WaveNoteError | undefined, confirmation: string = '已保存并确认设备状态'): void {
+    this.status = error ? `操作未完成 ${error.code} · ${error.operation}` : confirmation;
     this.append(this.status);
   }
 
@@ -1558,7 +1593,7 @@ struct Index {
 
   private back(): void {
     if (this.page === 'player') this.closePlayer();
-    if (['mic', 'vcs', 'power', 'info', 'advanced'].includes(this.page)) {
+    if (['mic', 'vcs', 'power', 'recordingDuration', 'info', 'advanced'].includes(this.page)) {
       this.page = 'settings';
     } else if (this.page === 'live') {
       this.page = 'recording';
