@@ -34,7 +34,11 @@ import {
   WaveNoteLocalAudio,
   WaveNoteMaintenanceDelegate,
   WaveNoteMaintenance,
-  WaveNoteDiagnosticsConfiguration
+  WaveNoteDiagnosticsConfiguration,
+  WaveNoteBluetoothFirmwareUpdate,
+  WaveNoteBluetoothFirmwareUpdateDelegate,
+  WaveNoteOTAProgress,
+  WaveNoteOTAState
 } from '@wavenote/sdk';
 import { NoiseSuppressionLevel, PlaybackState, PlayerEvent, WaveNoteAudioPlayer, WaveNoteAudioDenoiser } from '@wavenote/audio-engine';
 import { playbackFraction, playbackTarget } from '../DemoPlayerState';
@@ -65,6 +69,14 @@ struct Index {
   @State private bitrate: string = '32';
   @State private autoPowerOff: string = '10';
   @State private detail: string = '设备状态未知';
+  @State private otaProgressLabel: string = '';
+  @State private otaCanCancel: boolean = false;
+  @State private otaStatus: string = '';
+  @State private otaSelected: boolean = false;
+  @State private otaSelecting: boolean = false;
+  @State private otaBusy: boolean = false;
+  private otaFile: string = '';
+  private otaSelectionEpoch: number = 0;
   @State private settingsDetail: string = '设置字段未知';
   @State private recordingState: string = '未知';
   @State private recordingFile: string = '未知';
@@ -143,7 +155,7 @@ struct Index {
           systemDateTime.getUptime(systemDateTime.TimeType.STARTUP) / 1000);
         this.syncFiles = [];
       }
-      if (!this.ready && this.page !== 'home') {
+      if (!this.ready && this.page !== 'home' && this.page !== 'ota') {
         this.page = 'home';
       }
     },
@@ -216,6 +228,12 @@ struct Index {
   private provider: HTTPIdentityProvider = new HTTPIdentityProvider(
     new BuildIdentityProvider(getContext(this) as common.UIAbilityContext));
   private operation: WaveNoteOperation | undefined;
+  private otaDelegate: WaveNoteBluetoothFirmwareUpdateDelegate = {
+    didUpdate: (_updater: WaveNoteBluetoothFirmwareUpdate, progress: WaveNoteOTAProgress): void => {
+      this.applyOTAProgress(progress);
+    }
+  };
+
   private settingsDelegate: WaveNoteDeviceSettingsDelegate = {
     didUpdate: (settings: WaveNoteDeviceSettings, snapshot: WaveNoteSettingsSnapshot): void => {
       this.settingsSnapshot = snapshot;
@@ -301,6 +319,8 @@ struct Index {
     this.sdk.liveAudio.delegate = this.liveDelegate;
     this.sdk.wifi.delegate = this.wifiDelegate;
     this.sdk.maintenance.delegate = this.maintenanceDelegate;
+    this.sdk.bluetoothFirmwareUpdate.delegate = this.otaDelegate;
+    this.applyOTAProgress(this.sdk.bluetoothFirmwareUpdate.snapshot);
     if (!this.configured) {
       this.configure();
     }
@@ -320,6 +340,8 @@ struct Index {
     this.sdk.liveAudio.delegate = undefined;
     this.sdk.wifi.delegate = undefined;
     this.sdk.maintenance.delegate = undefined;
+    this.sdk.bluetoothFirmwareUpdate.delegate = undefined;
+    this.discardOTASelection();
   }
 
   onBackPress(): boolean {
@@ -342,7 +364,7 @@ struct Index {
             .onClick(() => this.back())
         }
         Text(this.page === 'home' ? (this.ready && this.currentSerial ? this.currentSerial : 'WaveNote') :
-          this.page === 'player' ? '播放器' : this.page === 'settings' ? '设备设置' : this.page === 'recording' ? '当前录音' :
+          this.page === 'player' ? '播放器' : this.page === 'settings' ? '设备设置' : this.page === 'ota' ? '蓝牙固件升级' : this.page === 'recording' ? '当前录音' :
             this.page === 'files' ? '设备文件' : this.page === 'mic' ? '麦克风增益' :
               this.page === 'vcs' ? '振动传感器增益' : this.page === 'power' ? '自动关机' :
                 this.page === 'recordingDuration' ? '录音文件时长' :
@@ -498,6 +520,41 @@ struct Index {
               this.page = 'maintenance';
             })
           }
+          if (this.page === 'ota') {
+            Text(this.ready ? '业务蓝牙已就绪' : '业务蓝牙未就绪')
+              .fontSize(13)
+              .fontColor('#5A6773')
+              .width('100%')
+              .padding({ left: 20, right: 20, top: 12, bottom: 12 })
+            this.note('请先确认固件适用于当前设备，升级过程中保持设备供电。')
+            this.listRow('选择本地固件', this.otaSelected ? '已选择' : '', () => {
+              void this.selectOTAFirmware();
+            }, !this.otaBusy && !this.otaSelecting)
+            if (this.otaProgressLabel) {
+              Text(this.otaProgressLabel)
+                .fontSize(13)
+                .fontColor('#5A6773')
+                .width('100%')
+                .padding({ left: 20, right: 20, top: 12, bottom: 12 })
+            }
+            if (this.otaStatus) {
+              Text(this.otaStatus)
+                .fontSize(13)
+                .fontColor('#5A6773')
+                .width('100%')
+                .padding({ left: 20, right: 20, top: 12, bottom: 12 })
+            }
+            Button('开始升级')
+              .enabled(this.ready && this.otaSelected && !this.otaBusy && !this.otaSelecting)
+              .onClick(() => this.confirm('确认使用所选固件升级当前设备', () => this.startOTA()))
+            if (this.otaBusy) {
+              Button('取消升级')
+                .enabled(this.otaCanCancel)
+                .onClick(() => this.sdk.bluetoothFirmwareUpdate.cancel(error => {
+                  if (error) this.otaStatus = '取消请求未完成（' + error.code + '）';
+                }))
+            }
+          }
           if (this.page === 'settings') {
             this.title('通用')
             this.listRow('刷新设备状态', '', () => this.sdk.refreshDeviceInformation(), !this.settingBusy)
@@ -526,6 +583,7 @@ struct Index {
               () => this.showInfo('设备存储', '容量保留设备原始单位，此页面仅查看使用情况。'))
             this.listRow('固件版本', this.settingsSnapshot.firmwareVersion ?? '未知', () => {
             })
+            this.listRow('蓝牙固件升级', '', () => { this.page = 'ota'; })
             this.listRow('自动关机', powerLabel(this.settingsSnapshot.autoPowerOffMinutes), () => {
               this.page = 'power';
             }, !this.settingBusy)
@@ -1590,9 +1648,95 @@ struct Index {
     });
   }
 
+  private applyOTAProgress(progress: WaveNoteOTAProgress | undefined): void {
+    this.otaBusy = progress !== undefined && progress.state < WaveNoteOTAState.COMPLETED;
+    this.otaCanCancel = progress?.canCancel === true;
+    if (!progress) {
+      this.otaProgressLabel = '';
+      return;
+    }
+    const states = ['准备升级', '正在升级', '正在回连升级设备', '设备正在重启', '固件升级成功', '升级已取消', '升级失败'];
+    const label = states[progress.state];
+    this.otaProgressLabel = progress.state === WaveNoteOTAState.PREPARING ?
+      label + '，正在检查设备或准备固件…' : label + ' · ' + progress.progress + '%';
+    if (progress.error) {
+      this.otaProgressLabel += '（' + progress.error.code + ' · ' + progress.error.operation +
+        (progress.nativeErrorCode === undefined ? '' : ' · 杰理 ' + progress.nativeErrorCode) + '）';
+    }
+  }
+
+  private removeOTAFirmware(path: string): void {
+    if (path) void fs.unlink(path).catch(() => { this.append('升级临时文件清理失败'); });
+  }
+
+  private discardOTASelection(): void {
+    this.otaSelectionEpoch++;
+    this.otaSelecting = false;
+    this.removeOTAFirmware(this.otaFile);
+    this.otaFile = '';
+    this.otaSelected = false;
+  }
+
+  private async selectOTAFirmware(): Promise<void> {
+    if (this.otaBusy || this.otaSelecting) return;
+    const epoch = ++this.otaSelectionEpoch;
+    this.otaSelecting = true;
+    this.otaStatus = '';
+    let copy = '';
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const selected = await new picker.DocumentViewPicker(context).select({ maxSelectNumber: 1 });
+      if (!selected.length || epoch !== this.otaSelectionEpoch) return;
+      copy = context.cacheDir + '/wavenote-ota-' + Date.now() + '-' + epoch;
+      const source = await fs.open(selected[0], fs.OpenMode.READ_ONLY);
+      try {
+        const destination = await fs.open(copy, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+        try { await fs.copyFile(source.fd, destination.fd); }
+        finally { await fs.close(destination); }
+      } finally { await fs.close(source); }
+      if (epoch !== this.otaSelectionEpoch) return;
+      this.removeOTAFirmware(this.otaFile);
+      this.otaFile = copy;
+      copy = '';
+      this.otaSelected = true;
+      this.otaProgressLabel = '';
+    } catch {
+      if (epoch === this.otaSelectionEpoch) this.otaStatus = '无法读取或复制固件文件。';
+    } finally {
+      this.removeOTAFirmware(copy);
+      if (epoch === this.otaSelectionEpoch) this.otaSelecting = false;
+    }
+  }
+
+  private startOTA(): void {
+    if (!this.ready || this.otaBusy || !this.otaFile) return;
+    const path = this.otaFile;
+    this.otaFile = '';
+    this.otaSelected = false;
+    this.otaBusy = true;
+    this.otaStatus = '';
+    this.otaProgressLabel = '';
+    const updater = this.sdk.bluetoothFirmwareUpdate;
+    const previous = updater.snapshot;
+    updater.start(path, error => {
+      this.removeOTAFirmware(path);
+      const result = updater.snapshot;
+      const terminal = result && result !== previous && result.state >= WaveNoteOTAState.COMPLETED ? result : undefined;
+      if (terminal) {
+        this.applyOTAProgress(terminal);
+      } else {
+        this.applyOTAProgress(undefined);
+        if (error) this.otaStatus = '无法启动升级（' + error.code + ' · ' + error.operation + '）';
+      }
+      if (error) this.appendSDKLog('WaveNote OTA result=failed code=' + error.code +
+        ' operation=' + error.operation + (terminal?.nativeErrorCode === undefined ? '' : ' nativeCode=' + terminal.nativeErrorCode));
+    });
+  }
+
   private back(): void {
     if (this.page === 'player') this.closePlayer();
-    if (['mic', 'vcs', 'power', 'recordingDuration', 'info', 'advanced'].includes(this.page)) {
+    if (this.page === 'ota') this.discardOTASelection();
+    if (['ota', 'mic', 'vcs', 'power', 'recordingDuration', 'info', 'advanced'].includes(this.page)) {
       this.page = 'settings';
     } else if (this.page === 'live') {
       this.page = 'recording';
