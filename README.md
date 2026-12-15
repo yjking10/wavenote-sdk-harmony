@@ -24,11 +24,27 @@ Demo 使用 `WaveNoteSDK 0.2.8` 候选版 HAR，面向 Note R201 / R202 Opus。�
 
 在 Demo 根目录执行 `ohpm install --all`，或在 DevEco 中同步依赖。设备 SDK HAR 包含 arm64-v8a 和 x86_64 原生密码库；音频引擎 HAR 仅提供 arm64-v8a，Demo 音频播放需要 arm64 设备。使用蓝牙和 Wi-Fi 前仍须处理系统授权、蓝牙状态和选网确认；SDK 不代替宿主展示业务授权页面。
 
-## 运行 Demo 的开发凭据
+## Demo 设备归属与重连
 
-Demo 使用 `demo-user` 和 `entry/src/main/ets/BuildIdentityProvider.ets` 中的身份 Provider。构建模式不会自动替换该文件：随附的 [Debug 模板](entry/src/debug/ets/BuildIdentityProvider.ets) 在应用私有偏好中保存设备与用户标识的摘要以模拟账户归属，并非生产鉴权；[Release 模板](entry/src/release/ets/BuildIdentityProvider.ets) 在未接入真实宿主服务时会明确失败。
+DevEco 直接运行与命令行 Debug、Release 构建共用 [HTTPIdentityProvider](entry/src/main/ets/HTTPIdentityProvider.ets)。未配置 HTTP 服务时，Demo 使用 `demo-user` 和应用私有偏好持久化模拟归属。有 HTTP 配置时，Provider 从宿主登录会话取凭据，通过同一套设备绑定接口查询、绑定和解绑。
 
-R201 不需要 R202 身份材料。R202 联调时，宿主须实现 Provider，从可信开发服务取得当前设备签名和开发用户密钥；用户标识须与页面一致，设备 SN 须精确匹配。[example-credentials.json](example-credentials.json) 仅说明材料字段，Demo 不会自动读取该文件或 `local-credentials.json`。请通过宿主 Provider 接入材料，不要将生产私钥写入代码、配置、日志或应用包。
+当前用户没有成功连接记录时，请手动扫描并选择设备。连接就绪后，SDK 按当前用户保存设备 SN。下次启动时，SDK 从新扫描结果中匹配该 SN 并再次检查归属。有本地绑定记录但还没有成功连接过时，仍需手动选择。
+
+R201 使用本地模拟归属即可联调。R202 的本地 Debug 联调按下节设置；如配置了 HTTP 归属服务，HTTP 分支和 Android 示例一样只处理归属，R202 握手仍需由宿主身份服务提供材料。
+
+## R202 本地真机配置
+
+1. 将 [example-credentials.json](example-credentials.json) 复制为 Harmony Demo 根目录下的 `local-credentials.json`。使用 `demo-user`，填写目标设备的完整 SN、针对该 SN 的 Base64 签名，以及配对的开发用户公私钥（SPKI / PKCS#8，均用 Base64）。如果设备已固定用户公钥，使用与之匹配的密钥对。
+2. 在 DevEco 里安装并启动一次使用调试证书签名的 Debug Demo，保持测试手机通过 USB 连接，然后在 Demo 根目录运行下列命令。将参数替换为 DevEco `hdc` 路径和测试手机的 HDC 标识，脚本会从 Harmony JSON 读取目标 SN。
+
+   ```sh
+   python3 scripts/provision-r202.py \
+     --hdc /path/to/DevEco/hdc --target '<手机 HDC 标识>'
+   ```
+
+3. 重新启动 Demo。首次连接手动扫描并选择设备，成功到达就绪状态后，后续启动可以使用同一份材料自动重连。若只想验证电脑上的配置，传入 `--check`，脚本不会联系手机。HDC 写入应用私有目录要求应用使用调试签名并已启动。参阅 [DevEco 应用沙箱调试指南](https://developer.huawei.com/consumer/en/doc/harmonyos-guides/ide-device-file-explorer/)。
+
+`local.properties` 的 `sdk.dir` 用于定位本机 SDK。联调脚本只读 `local-credentials.json` 中的现成签名和用户密钥对，并写入测试应用的私有目录。实际 JSON 由 Git 忽略，构建时也不会打入 HAP。应用只在 Debug 模式读取这份材料。更换测试目标需要重新写入材料；联调完成后可在 DevEco 的应用文件浏览器删除私有目录中的 `r202-local.json`。发布应用应使用宿主身份服务。
 
 ## 初始化与连接
 
@@ -198,7 +214,7 @@ Provider 是 SDK 与接入方账户服务之间的适配层。每次调用必须
 | `fetchDeviceSignature` | 为 R202 当前连接从可信服务获取设备签名                         |
 | `fetchUserKeyPair`     | 提供当前用户稳定且匹配的 RSA-2048 用户密钥对                   |
 
-服务端应基于当前登录会话鉴权，不以客户端传入的用户标识代替授权；绑定和解绑应具备幂等保护。R202 每次连接都需要取得签名及用户密钥。用户公钥为 X.509 SPKI DER 的 Base64，私钥为 PKCS#8 DER 的 Base64。生产云端私钥不得打包到应用；签名、私钥、登录凭据及原始身份数据不得写入日志或仓库。[HTTPIdentityProvider.ets](entry/src/main/ets/HTTPIdentityProvider.ets) 展示绑定契约适配：宿主须提供登录会话与安全 HTTPS 客户端，负责 TLS 验证、禁止重定向和缓存、限制响应大小及取消请求；R202 签名和密钥由宿主接口提供。
+服务端应基于当前登录会话鉴权，不以客户端传入的用户标识代替授权；绑定和解绑应具备幂等保护。R202 每次连接都需要取得签名及用户密钥。用户公钥为 X.509 SPKI DER 的 Base64，私钥为 PKCS#8 DER 的 Base64。生产云端私钥不得打包到应用；签名、私钥、登录凭据及原始身份数据不得写入日志或仓库。配置 [HTTPIdentityProvider.ets](entry/src/main/ets/HTTPIdentityProvider.ets) 的网络分支时，宿主须提供登录会话与安全 HTTPS 客户端，负责 TLS 验证、禁止重定向和缓存、限制响应大小及取消请求。
 
 ## 蓝牙固件升级与本地音频处理
 
@@ -208,7 +224,7 @@ Provider 是 SDK 与接入方账户服务之间的适配层。每次调用必须
 
 1. 安装支持 HarmonyOS 6.0.0 / API20 的 DevEco Studio，并用 DevEco 打开本 Demo 目录。确认 `entry/libs/wavenote-sdk-0.2.8.har` 和 `entry/libs/wavenote-audio-engine-1.0.0.har` 已放入 Demo，依赖声明见 [entry/oh-package.json5](entry/oh-package.json5)。
 2. 如果根目录没有 `build-profile.json5`，将 [build-profile.example.json5](build-profile.example.json5) 复制为 `build-profile.json5`。在 DevEco 中选择 `default` 产品及 Debug 模式，配置适用于目标包名和设备的调试证书与 Profile。
-3. 检查 [BuildIdentityProvider.ets](entry/src/main/ets/BuildIdentityProvider.ets) 的实际内容：页面直接引用此文件，切换 Debug / Release 不会自动切换 Provider。需要本地模拟时，可将 [Debug 模板](entry/src/debug/ets/BuildIdentityProvider.ets) 复制到此路径；R202 的签名和用户密钥仍须由宿主 Provider 获取。Release 构建前必须将此文件替换为真实身份服务实现，并检查不含开发凭据；[Release 模板](entry/src/release/ets/BuildIdentityProvider.ets) 仅提供明确失败的占位实现。不要将含凭据的文件随 Demo 分发。
-4. 在 DevEco 中同步依赖，连接设备后构建并运行。启动后授予蓝牙权限，扫描并选择设备，绑定成功后连接。Wi-Fi 快传按系统提示完成选网。
+3. 在 DevEco 中同步依赖，连接设备后构建并运行。
+4. 授予蓝牙权限，扫描并选择设备，绑定成功后连接。Wi-Fi 快传按系统提示完成选网。
 
 本地签名配置和证书不得提交或分发。Release 需使用正式宿主签名并接入真实身份服务；未签名 HAP 不能直接部署。构建输出位于 `entry/build/default/outputs/default/`。真机功能须在目标设备上单独验收。

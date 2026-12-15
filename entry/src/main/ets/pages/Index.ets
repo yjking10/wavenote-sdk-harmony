@@ -38,7 +38,8 @@ import {
 } from '@wavenote/sdk';
 import { NoiseSuppressionLevel, PlaybackState, PlayerEvent, WaveNoteAudioPlayer, WaveNoteAudioDenoiser } from '@wavenote/audio-engine';
 import { playbackFraction, playbackTarget } from '../DemoPlayerState';
-import { BuildIdentityProvider, IDENTITY_LABEL } from '../BuildIdentityProvider';
+import { BuildIdentityProvider, DEMO_USER_IDENTIFIER, IDENTITY_LABEL } from '../BuildIdentityProvider';
+import { HTTPIdentityProvider } from '../HTTPIdentityProvider';
 import { DemoSync, SyncAdapter, SyncFile } from '../DemoSync';
 import { DemoRecordingClock } from '../DemoClock';
 import { DemoTransferRate, fastTransferBlockReason, parseGain, powerLabel, transferPercent, transferSpeedText } from '../DemoPresentation';
@@ -212,7 +213,8 @@ struct Index {
   };
   private liveOperation: WaveNoteOperation | undefined;
   private sdk: WaveNoteSDK = WaveNoteSDK.getInstance(getContext(this) as common.UIAbilityContext);
-  private provider: BuildIdentityProvider = new BuildIdentityProvider(getContext(this) as common.UIAbilityContext);
+  private provider: HTTPIdentityProvider = new HTTPIdentityProvider(
+    new BuildIdentityProvider(getContext(this) as common.UIAbilityContext));
   private operation: WaveNoteOperation | undefined;
   private settingsDelegate: WaveNoteDeviceSettingsDelegate = {
     didUpdate: (settings: WaveNoteDeviceSettings, snapshot: WaveNoteSettingsSnapshot): void => {
@@ -381,13 +383,10 @@ struct Index {
           if (this.page === 'home') {
             this.title('连接设备')
             this.listRow(this.status === '扫描中' ? '正在扫描…' : '开始扫描', '', () => {
-              if (!this.configured) {
-                this.configure();
-              }
               if (this.configured) {
                 void this.scan();
               }
-            },!this.selecting && !this.ready && this.status !== '扫描中')
+            }, this.configured && !this.selecting && !this.ready && this.status !== '扫描中')
             this.listRow('蓝牙：' + this.bluetoothStatus, '', () => {
             })
             Row({ space: 8 }) {
@@ -1274,7 +1273,7 @@ struct Index {
     try {
       this.session++;
       this.stopSync();
-      this.sdk.configure(new WaveNoteSDKConfiguration('demo-user', true, 2, this.provider, true));
+      this.sdk.configure(new WaveNoteSDKConfiguration(DEMO_USER_IDENTIFIER, true, 2, this.provider, true));
       this.configured = true;
       this.currentSerial = '';
       this.savedPath = '';
