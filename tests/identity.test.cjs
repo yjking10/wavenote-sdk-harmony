@@ -19,14 +19,38 @@ const sdk = { WaveNoteOwnership: { UNBOUND: 0, CURRENT_USER: 1, ANOTHER_USER: 2 
   WaveNoteDeviceSignature, WaveNoteUserKeyPair, WaveNoteErrorCode: { IDENTITY_PROVIDER_UNAVAILABLE: 1013 } };
 const deps = { '@wavenote/sdk': sdk, '@kit.ArkData': { preferences: { getPreferencesSync: () => prefs } }, '@kit.CryptoArchitectureKit': { cryptoFramework: { createMd: () => { const hash = crypto.createHash('sha256'); return { updateSync: input => hash.update(input.data), digestSync: () => ({ data: Uint8Array.from(hash.digest()) }) }; } } }, '@kit.ArkTS': { util: { TextEncoder: class { encodeInto(s) { return new TextEncoder().encode(s); } } } } };
 deps['@kit.ArkTS'].util.generateRandomUUID = crypto.randomUUID;
+deps['@kit.ArkTS'].util.Base64Helper = class {
+  decodeSync(value) { return Uint8Array.from(Buffer.from(value, 'base64')); }
+  encodeToStringSync(value) { return Buffer.from(value).toString('base64'); }
+};
+deps['@kit.CryptoArchitectureKit'].cryptoFramework.createAsyKeyGenerator = algorithm => {
+  assert.equal(algorithm, 'RSA2048');
+  return { convertKeySync(publicKey, privateKey) {
+    assert.equal(publicKey, null);
+    const key = crypto.createPrivateKey({ key: Buffer.from(privateKey.data), format: 'der', type: 'pkcs8' });
+    return { priKey: { key, clearMem() { this.key = undefined; } } };
+  } };
+};
+deps['@kit.CryptoArchitectureKit'].cryptoFramework.createSign = algorithm => {
+  assert.equal(algorithm, 'RSA2048|PKCS1|SHA256');
+  let privateKey;
+  return {
+    initSync(key) { privateKey = key; },
+    signSync(input) {
+      const signature = crypto.sign('sha256', input.data, {
+        key: privateKey.key, padding: crypto.constants.RSA_PKCS1_PADDING
+      });
+      return { data: Uint8Array.from(signature) };
+    }
+  };
+};
 let deployedIdentity;
 let reads = 0;
-deps['@kit.CoreFileKit'] = { fileIo: { readTextSync(path, options) {
-  reads++;
-  assert.equal(path, '/sandbox/files/r202-local.json');
-  if (!deployedIdentity) throw new Error('File not found');
-  return JSON.stringify(deployedIdentity).slice(0, options.length);
-} } };
+deps['@kit.ArkTS'].util.TextDecoder = {
+  create(encoding, options) {
+    return { decodeToString: data => new TextDecoder(encoding, options).decode(data) };
+  }
+};
 function loadModule(name) {
   const source = fs.readFileSync('harmony/Demo/entry/src/main/ets/' + name + '.ets', 'utf8');
   const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
@@ -37,7 +61,15 @@ function loadModule(name) {
 const { BuildIdentityProvider, DEMO_USER_IDENTIFIER } = loadModule('BuildIdentityProvider');
 const { HTTPIdentityProvider } = loadModule('HTTPIdentityProvider');
 function provider(http, debug = true) {
-  return new HTTPIdentityProvider(new BuildIdentityProvider({ applicationInfo: { debug }, filesDir: '/sandbox/files' }), http);
+  const resourceManager = {
+    getRawFileContentSync(name) {
+      reads++;
+      assert.equal(name, 'wavenote-r202-debug.json');
+      if (!deployedIdentity) throw new Error('Resource not found');
+      return new TextEncoder().encode(JSON.stringify(deployedIdentity));
+    }
+  };
+  return new HTTPIdentityProvider(new BuildIdentityProvider({ applicationInfo: { debug }, resourceManager }), http);
 }
 function call(provider, method, ...inputs) {
   return new Promise(resolve => provider[method](...inputs, (...args) => resolve(args)));
@@ -80,24 +112,33 @@ test('本地 R202 归属记录不能替代握手材料', async () => {
   assert.equal(keysError.operation, 'userKeyPair');
 });
 
-test('Debug 重启后可读取与目标 SN 对应的材料，Release 不读取联调文件', async () => {
-  const serial = 'R20220260101000001';
+test('Debug 为每台 R202 动态签名，Release 不读取联调私钥', async () => {
+  const firstSerial = 'R20220260101000001';
+  const secondSerial = 'R20220260101000002';
+  const signing = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
   const fixture = {
-    serialNumber: serial, userIdentifier: DEMO_USER_IDENTIFIER, serialSignatureBase64: 'test-signature',
+    userIdentifier: DEMO_USER_IDENTIFIER,
+    demoR202CloudPrivateKeyPkcs8B64: signing.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'),
     userPublicKeySpkiBase64: 'test-public', userPrivateKeyPkcs8Base64: 'test-private'
   };
   deployedIdentity = fixture;
   try {
     const first = provider();
-    assert.equal((await call(first, 'fetchDeviceSignature', 'wrong-device', DEMO_USER_IDENTIFIER))[1].code, 1013);
+    assert.equal((await call(first, 'fetchDeviceSignature', firstSerial, 'another-user'))[1].code, 1013);
     assert.equal((await call(first, 'fetchUserKeyPair', DEMO_USER_IDENTIFIER))[1].code, 1013);
     const restarted = provider();
-    assert.equal((await call(restarted, 'fetchDeviceSignature', serial, DEMO_USER_IDENTIFIER))[0].serialSignatureBase64,
-      fixture.serialSignatureBase64);
+    const [signatureA] = await call(restarted, 'fetchDeviceSignature', firstSerial, DEMO_USER_IDENTIFIER);
     assert.equal((await call(restarted, 'fetchUserKeyPair', DEMO_USER_IDENTIFIER))[0].userPrivateKeyPkcs8Base64,
       fixture.userPrivateKeyPkcs8Base64);
+    const [signatureB] = await call(restarted, 'fetchDeviceSignature', secondSerial, DEMO_USER_IDENTIFIER);
+    const verify = (serial, signature) => crypto.verify('sha256', Buffer.from(serial, 'ascii'),
+      { key: signing.publicKey, padding: crypto.constants.RSA_PKCS1_PADDING },
+      Buffer.from(signature.serialSignatureBase64, 'base64'));
+    assert.ok(verify(firstSerial, signatureA));
+    assert.ok(verify(secondSerial, signatureB));
+    assert.equal(verify(secondSerial, signatureA), false);
     const readsBeforeRelease = reads;
-    assert.equal((await call(provider(undefined, false), 'fetchDeviceSignature', serial, DEMO_USER_IDENTIFIER))[1].code, 1013);
+    assert.equal((await call(provider(undefined, false), 'fetchDeviceSignature', firstSerial, DEMO_USER_IDENTIFIER))[1].code, 1013);
     assert.equal(reads, readsBeforeRelease);
   } finally {
     deployedIdentity = undefined;

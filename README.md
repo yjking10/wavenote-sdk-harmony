@@ -34,17 +34,11 @@ R201 使用本地模拟归属即可联调。R202 的本地 Debug 联调按下节
 
 ## R202 本地真机配置
 
-1. 将 [example-credentials.json](example-credentials.json) 复制为 Harmony Demo 根目录下的 `local-credentials.json`。使用 `demo-user`，填写目标设备的完整 SN、针对该 SN 的 Base64 签名，以及配对的开发用户公私钥（SPKI / PKCS#8，均用 Base64）。如果设备已固定用户公钥，使用与之匹配的密钥对。
-2. 在 DevEco 里安装并启动一次使用调试证书签名的 Debug Demo，保持测试手机通过 USB 连接，然后在 Demo 根目录运行下列命令。将参数替换为 DevEco `hdc` 路径和测试手机的 HDC 标识，脚本会从 Harmony JSON 读取目标 SN。
+1. 将 [example-credentials.json](example-credentials.json) 复制为 Harmony Demo 根目录下的 `local-credentials.json`。使用 `demo-user`，将 Android Demo 本机 `local.properties` 中的开发联调值填入 `demoR202CloudPrivateKeyPkcs8B64`，并填写配对的开发用户公私钥（SPKI / PKCS#8，均用 Base64）。如果设备已固定用户公钥，使用与之匹配的密钥对。
+2. 在 DevEco 选择 Debug 构建并运行，也可从 Harmony 工程根目录执行 `bash scripts/build-demo.sh debug`。Hvigor 构建时直接读取该 JSON。修改本地文件后，重新构建并安装 Debug HAP。
+3. 首次连接手动扫描并选择设备。Demo 按所选 R202 的 SN 生成 RSA-2048 PKCS#1 v1.5 / SHA-256 签名，设备用自身 SN 验证。连接成功后，SDK 可在下次启动时自动重连。信任同一开发签名公钥且使用匹配用户密钥的测试设备可共用这份配置。
 
-   ```sh
-   python3 scripts/provision-r202.py \
-     --hdc /path/to/DevEco/hdc --target '<手机 HDC 标识>'
-   ```
-
-3. 重新启动 Demo。首次连接手动扫描并选择设备，成功到达就绪状态后，后续启动可以使用同一份材料自动重连。若只想验证电脑上的配置，传入 `--check`，脚本不会联系手机。HDC 写入应用私有目录要求应用使用调试签名并已启动。参阅 [DevEco 应用沙箱调试指南](https://developer.huawei.com/consumer/en/doc/harmonyos-guides/ide-device-file-explorer/)。
-
-`local.properties` 的 `sdk.dir` 用于定位本机 SDK。联调脚本只读 `local-credentials.json` 中的现成签名和用户密钥对，并写入测试应用的私有目录。实际 JSON 由 Git 忽略，构建时也不会打入 HAP。应用只在 Debug 模式读取这份材料。更换测试目标需要重新写入材料；联调完成后可在 DevEco 的应用文件浏览器删除私有目录中的 `r202-local.json`。发布应用应使用宿主身份服务。
+`local.properties` 的 `sdk.dir` 用于定位本机 SDK。实际 JSON 和生成的资源由 Git 忽略。配置了联调材料的 Debug HAP 含开发私钥，只用于受控本地真机测试，请勿分发。Release 构建不会读取本地凭据文件，也不会将联调密钥打入 HAP。发布应用应由宿主身份服务提供签名。
 
 ## 初始化与连接
 

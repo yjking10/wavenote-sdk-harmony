@@ -5,6 +5,7 @@ oh_modules/
 **/build/
 local.properties
 local-credentials.json
+/entry/.r202-debug/
 /build-profile.json5
 entry/libs/*.har
 **/oh-package-lock.json5
