@@ -2,6 +2,33 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { DemoSync } = require(process.env.DEMO_SYNC_BUILD + '/DemoSync.js');
 
+test('重新同步在 Note 和 Call 都成功后才替换列表', () => {
+  const old = { name: 'old', size: 1, mode: 1 };
+  const note = { name: 'note', size: 2, mode: 1 };
+  const call = { name: 'call', size: 3, mode: 2 };
+  const pending = new Map();
+  let visible = [old];
+  let published = 0;
+  const sync = new DemoSync({
+    recording: cb => cb(1, null), list: (mode, cb) => pending.set(mode, cb),
+    listed: files => { visible = files; published++; }, prepare: () => {},
+    changed: () => {}, finished: () => {}
+  });
+  sync.start();
+  pending.get(1)([note], null);
+  assert.deepEqual(visible, [old]);
+  pending.get(2)(null, '读取失败');
+  assert.deepEqual(visible, [old]);
+  assert.equal(published, 0);
+
+  sync.start();
+  pending.get(1)([note], null);
+  assert.deepEqual(visible, [old]);
+  pending.get(2)([call], null);
+  assert.deepEqual(visible, [note, call]);
+  assert.equal(published, 1);
+});
+
 test('同步两个模式，复用完整缓存并续传缺失文件', () => {
   const calls = []; let finished = '';
   const adapter = {
@@ -26,6 +53,32 @@ test('录音状态未知时不读取文件', () => {
   let lists = 0; let message = '';
   new DemoSync({ recording: cb => cb(0, null), list: () => { lists++; }, find: () => {}, download: () => () => {}, changed: () => {}, finished: value => { message = value; } }).start();
   assert.equal(lists, 0); assert.match(message, /录音状态/);
+});
+
+test('查询录音状态期间收到录音通知，等查询完成后暂停同步', () => {
+  let complete, lists = 0;
+  const messages = [];
+  const sync = new DemoSync({
+    recording: cb => { complete = cb; },
+    list: (_mode, cb) => { lists++; cb([], null); },
+    find: () => {}, download: () => () => {}, changed: () => {},
+    finished: message => messages.push(message)
+  });
+  sync.start();
+  assert.equal(sync.stopAfterRecordingCheck(), true);
+  assert.equal(sync.busy, true);
+  assert.deepEqual(messages, []);
+
+  // 即使回调给出 STOPPED，本轮也应遵循已经收到的暂停同步请求。
+  complete(1, null);
+  assert.equal(lists, 0);
+  assert.equal(sync.busy, false);
+  assert.match(messages[0], /文件同步已暂停/);
+  assert.equal(sync.stopAfterRecordingCheck(), false);
+
+  sync.start();
+  complete(1, null);
+  assert.equal(lists, 2);
 });
 
 test('Wi-Fi 同步在读取列表后准备传输', () => {
@@ -94,11 +147,11 @@ test('切换等待中连接中断时忽略迟到的停止回调', () => {
 test('同名 Note 与 Call 分别查询缓存，只有缺失的一项下载', () => {
   const found = []; const downloaded = []; const completed = [];
   new DemoSync({ recording: cb => cb(1, null), list: (mode, cb) => cb([{name:'same.vrc',size:10,mode}], null),
-    find: (file, cb) => { found.push(file.mode); cb(file.mode === 1 ? 10 : null, null); },
-    download: (file, cb) => { downloaded.push(file.mode); cb(null); return () => {}; },
-    row: (file, status) => { if (status === '同步完成') completed.push(file.mode); },
+    find: (file, cb) => { found.push(file.mode); cb(file.mode === 1 ? 10 : null, null, 1200); },
+    download: (file, cb) => { downloaded.push(file.mode); cb(null, true, 3400); return () => {}; },
+    row: (file, status, duration) => { if (status === '同步完成') completed.push([file.mode, duration]); },
     changed: () => {}, finished: () => {} }).start();
-  assert.deepEqual(found, [1, 2]); assert.deepEqual(downloaded, [2]); assert.deepEqual(completed, [1, 2]);
+  assert.deepEqual(found, [1, 2]); assert.deepEqual(downloaded, [2]); assert.deepEqual(completed, [[1, 1200], [2, 3400]]);
 });
 
 test('首页同步与普通下载保留设备源文件，只有明确操作才请求删除', () => {

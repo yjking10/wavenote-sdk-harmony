@@ -148,6 +148,8 @@ function startRecording(sdk: WaveNoteSDK): void {
 
 ## 文件同步与实时音频
 
+首页的「本地下载」在 SDK 配置后即可离线查看当前用户的已完成托管录音，按完成时间倒序显示文件名、设备、模式、音频大小和时长。解绑后仍可查询。点按条目可确认删除，仅影响本机托管音频及其断点。
+
 设备空闲且连接就绪后，使用 `count`、`page` 或 `list` 查询 Note / Call 文件。托管下载由 SDK 管理当前用户的本地音频；成功回调返回完整的私有 Ogg 文件。
 
 ```typescript
@@ -196,6 +198,8 @@ Wi-Fi 快传需先完成系统选网和 TCP 连接，再使用 `WaveNoteTransfer
 ## 解绑与退出登录
 
 用户请求解绑时调用 `unbindCurrentDevice` 并处理结果；支持 `eraseDeviceFiles` 重载。R202 会先执行相应设备停用或清空并回读，再调用 Provider 解绑；R201 保持云端解绑。普通维护操作不会隐式解除账户绑定。清空和解绑等操作应先让用户确认。
+
+使用本地模拟归属时，两个解绑入口只删除当前设备的模拟绑定，再清理 SDK 的重连记录。若模拟绑定已不存在，解绑仍会完成。
 
 ## 服务端与 `WaveNoteIdentityProvider`
 

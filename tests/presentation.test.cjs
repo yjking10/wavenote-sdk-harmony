@@ -1,6 +1,26 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { parseGain, powerLabel } = require(process.env.DEMO_SYNC_BUILD + '/DemoPresentation.js');
+
+test('按模式、大小和文件名复用旧行，顺序变化不影响进度与时长', () => {
+  const { reconcileSyncRows, syncFileKey } = require(process.env.DEMO_SYNC_BUILD + '/DemoPresentation.js');
+  const note = { name: 'same', size: 2000, mode: 1 };
+  const call = { ...note, mode: 2 };
+  const resized = { ...note, size: 2100 };
+  const complete = { status: '同步完成', received: 2000, durationMilliseconds: 74000 };
+  const partial = { status: '同步已停止', received: 250 };
+  const old = new Map([[syncFileKey(note), complete], [syncFileKey(call), partial]]);
+  const refreshed = reconcileSyncRows([call, note], old);
+  assert.deepEqual([...refreshed.values()], [partial, complete]);
+  assert.deepEqual([...reconcileSyncRows([resized], old).values()], [{ status: '等待同步', received: 0 }]);
+});
+
+test('显示下载大小与已知录音时长', () => {
+  const { syncSizeText, syncDurationText } = require(process.env.DEMO_SYNC_BUILD + '/DemoPresentation.js');
+  assert.equal(`${syncSizeText(800)} / ${syncSizeText(1250000)}`, '800 B / 1.25 MB');
+  assert.equal(syncDurationText(74500), ' · 时长 00:01:14');
+  assert.equal(syncDurationText(undefined), '');
+});
 test('增益仅接受 0–255 的整数', () => {
   assert.equal(parseGain('0'), 0); assert.equal(parseGain('255'), 255);
   for (const value of ['', '256', '-1', '1.5', ' 5']) assert.equal(parseGain(value), null);

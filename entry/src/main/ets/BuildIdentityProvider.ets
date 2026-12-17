@@ -46,8 +46,9 @@ export class BuildIdentityProvider implements WaveNoteIdentityProvider {
   }
   async unbind(serial:string,user:string,done:WaveNoteControlCompletion):Promise<void> {
     try { const store=this.store(),key=this.hash(serial),owner=store.getSync(key,'');
-      if(owner!==this.hash(user)){done(new WaveNoteError(1009,'demoUnbind'));return;}
-      store.deleteSync(key);await store.flush();done(undefined);
+      if(owner!==''&&owner!==this.hash(user)){done(new WaveNoteError(1009,'demoUnbind'));return;}
+      if(owner!=='')store.deleteSync(key);
+      await store.flush();done(undefined);
     } catch { done(new WaveNoteError(1012,'demoOwnershipStorage')); }
   }
 

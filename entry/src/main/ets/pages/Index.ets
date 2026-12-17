@@ -44,9 +44,10 @@ import { NoiseSuppressionLevel, PlaybackState, PlayerEvent, WaveNoteAudioPlayer,
 import { playbackFraction, playbackTarget } from '../DemoPlayerState';
 import { BuildIdentityProvider, DEMO_USER_IDENTIFIER, IDENTITY_LABEL } from '../BuildIdentityProvider';
 import { HTTPIdentityProvider } from '../HTTPIdentityProvider';
-import { DemoSync, SyncAdapter, SyncFile } from '../DemoSync';
+import { DemoSync, SyncAdapter } from '../DemoSync';
 import { DemoRecordingClock } from '../DemoClock';
-import { DemoTransferRate, fastTransferBlockReason, parseGain, powerLabel, transferPercent, transferSpeedText } from '../DemoPresentation';
+import { DemoTransferRate, SyncRow, fastTransferBlockReason, parseGain, powerLabel, reconcileSyncRows,
+  syncDurationText, syncFileKey, syncSizeText, transferPercent, transferSpeedText } from '../DemoPresentation';
 
 @Entry
 @Component
@@ -62,6 +63,9 @@ struct Index {
   @State private status: string = '未配置';
   @State private devices: WaveNoteDiscoveredDevice[] = [];
   @State private fileList: WaveNoteFile[] = [];
+  @State private localDownloads: WaveNoteLocalAudio[] = [];
+  @State private localDownloadsStatus: string = '';
+  private localDownloadsRequest: number = 0;
   @State private mode: number = 1;
   @State private settingIndex: number = 3;
   @State private gain: string = '10';
@@ -92,10 +96,9 @@ struct Index {
   @State private recordingBusy: boolean = false;
   @State private syncMessage: string = '连接后检查录音状态';
   @State private syncFiles: WaveNoteFile[] = [];
-  @State private syncRows: string[] = [];
-  @State private syncReceived: number[] = [];
+  @State private syncRows: Map<string, SyncRow> = new Map();
+  @State private activeFile: string = '';
   @State private syncSpeed: number | null = null;
-  @State private syncCompleted: number = 0;
   @State private transferState: string = '无传输';
   @State private wifiState: string = '关闭';
   @State private audioBytes: number = 0;
@@ -154,8 +157,9 @@ struct Index {
         this.clock.update(0, undefined, 1, Date.now() / 1000,
           systemDateTime.getUptime(systemDateTime.TimeType.STARTUP) / 1000);
         this.syncFiles = [];
+        this.syncRows = new Map();
       }
-      if (!this.ready && this.page !== 'home' && this.page !== 'ota') {
+      if (!this.ready && this.page !== 'home' && this.page !== 'ota' && this.page !== 'localDownloads') {
         this.page = 'home';
       }
     },
@@ -185,7 +189,6 @@ struct Index {
   private fastTimeout: number = -1;
   private fastCancelling: boolean = false;
   private fastDownloading: boolean = false;
-  private activeFile: string = '';
   private transferRate: DemoTransferRate = new DemoTransferRate();
   private syncTransport: WaveNoteTransferTransport = WaveNoteTransferTransport.BLUETOOTH;
   private sync: DemoSync | undefined;
@@ -197,28 +200,25 @@ struct Index {
       this.transferState =
         `状态 ${p.state} · 下载 ${p.receivedBytes}/${p.totalBytes} · 封装 ${p.convertedBytes}/${p.totalBytes}`;
       if (this.syncOperation?.identifier === p.operationID && this.activeFile) {
-        const index = this.syncFiles.findIndex(f => `${f.mode}:${f.name}` === this.activeFile);
-        if (index >= 0) {
-          const rows = this.syncRows.slice();
+        const row = this.syncRows.get(this.activeFile);
+        if (row) {
+          let status = row.status;
           if (p.state === WaveNoteOperationState.PREPARING || p.state === WaveNoteOperationState.CHECKING_STORAGE) {
-            rows[index] = '检查断点';
+            status = '检查断点';
           } else if (p.state === WaveNoteOperationState.RESUMING) {
-            rows[index] = '继续下载';
+            status = '继续下载';
           } else if (p.state === WaveNoteOperationState.RUNNING) {
-            rows[index] = '正在同步';
+            status = '正在同步';
             this.syncSpeed = this.transferRate.sample(p.receivedBytes,
               systemDateTime.getUptime(systemDateTime.TimeType.STARTUP) / 1000);
           } else if (p.state === WaveNoteOperationState.FINISHING) {
-            rows[index] = `正在生成音频文件 ${transferPercent(p.convertedBytes, p.totalBytes)}%`;
+            status = `正在生成音频文件 ${transferPercent(p.convertedBytes, p.totalBytes)}%`;
             this.syncSpeed = null;
           } else if (p.state === WaveNoteOperationState.REPACKAGING) {
-            rows[index] = '重新封装';
+            status = '重新封装';
             this.syncSpeed = null;
           }
-          this.syncRows = rows;
-          const received = this.syncReceived.slice();
-          received[index] = p.receivedBytes;
-          this.syncReceived = received;
+          this.updateSyncRow(this.activeFile, { status, received: Math.max(0, Math.min(p.receivedBytes, p.totalBytes)) });
         }
       }
     }
@@ -267,7 +267,7 @@ struct Index {
         this.closePlayer();
         if (this.page === 'player') this.page = 'home';
       }
-      if (snapshot.state !== 1 && this.syncBusy) {
+      if (snapshot.state !== 1 && this.syncBusy && !this.sync?.stopAfterRecordingCheck()) {
         this.stopSync();
       }
       if (this.ready && (previous === 2 || previous === 3) && snapshot.state === 1) {
@@ -365,7 +365,7 @@ struct Index {
         }
         Text(this.page === 'home' ? (this.ready && this.currentSerial ? this.currentSerial : 'WaveNote') :
           this.page === 'player' ? '播放器' : this.page === 'settings' ? '设备设置' : this.page === 'ota' ? '蓝牙固件升级' : this.page === 'recording' ? '当前录音' :
-            this.page === 'files' ? '设备文件' : this.page === 'mic' ? '麦克风增益' :
+            this.page === 'files' ? '设备文件' : this.page === 'localDownloads' ? '本地下载' : this.page === 'mic' ? '麦克风增益' :
               this.page === 'vcs' ? '振动传感器增益' : this.page === 'power' ? '自动关机' :
                 this.page === 'recordingDuration' ? '录音文件时长' :
                 this.page === 'info' ? this.infoTitle :
@@ -417,11 +417,12 @@ struct Index {
             }.width('100%').padding({ left: 20, right: 20, top: 12, bottom: 4 })
             Text(IDENTITY_LABEL).fontSize(12).fontColor('#738087').width('100%')
               .padding({ left: 35, right: 20, bottom: 12 })
+            this.listRow('本地下载', '', () => {
+              this.page = 'localDownloads';
+              this.refreshLocalDownloads();
+            })
             if (this.status === '扫描中') {
               this.listRow('停止扫描', '', () => this.sdk.stopScanning())
-            }
-            if (this.fastActive && !this.ready) {
-              this.listRow('关闭 Wi-Fi 快传', this.wifiState + ' · ' + this.syncMessage, () => this.toggleFast())
             }
             if (this.ready) {
               this.title('录音控制')
@@ -436,7 +437,9 @@ struct Index {
               } else {
                 this.listRow('停止录音', '结束正在进行或已暂停的录音', () => this.controlRecording(false), false, true)
               }
-              if (this.recordingCode === 2 || this.recordingCode === 3) {
+            }
+            if (this.ready || this.fastActive) {
+              if (!this.fastActive && (this.recordingCode === 2 || this.recordingCode === 3)) {
                 this.title('当前录音')
                 this.listRow(this.recordingCode === 3 ? '录音已暂停' : '正在录音',
                   '点击查看当前文件名和录音时长 · 文件同步已暂停', () => {
@@ -445,34 +448,39 @@ struct Index {
               } else {
                 this.title('录音文件')
                 this.syncRow()
-                this.listRow(this.fastSwitchPending ? '正在切换 Wi-Fi 快传' : this.fastActive ? '关闭 Wi-Fi 快传' : '使用 Wi-Fi 快传', this.wifiState,
-                  () => this.toggleFast())
-                ForEach(this.syncFiles, (file: WaveNoteFile, index: number) => {
+                this.listRow(this.fastSwitchPending ? '正在切换 Wi-Fi 快传' :
+                  this.fastActive ? '关闭 Wi-Fi 快传' : '使用 Wi-Fi 快传', this.wifiState, () => this.toggleFast())
+                ForEach(this.syncFiles, (file: WaveNoteFile) => {
                   Row({ space: 12 }) {
                     Column({ space: 4 }) {
                       Text(file.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor('#1C252E')
                         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-                      Text(`${file.mode === 1 ? 'Note' : 'Call'} · ${this.syncRows[index] ??
-                        '等待同步'} · ${transferPercent(this.syncReceived[index] ?? 0, file.size)}%${
-                        this.syncBusy && this.activeFile === `${file.mode}:${file.name}` ?
-                          transferSpeedText(this.syncRows[index] ?? '', this.syncSpeed) : ''}`)
+                      Text(`${file.mode === 1 ? 'Note' : 'Call'} · ${this.syncRows.get(syncFileKey(file))?.status ??
+                        '等待同步'} · ${transferPercent(this.syncRows.get(syncFileKey(file))?.received ?? 0, file.size)}%${
+                        this.syncBusy && this.activeFile === syncFileKey(file) ?
+                          transferSpeedText(this.syncRows.get(syncFileKey(file))?.status ?? '', this.syncSpeed) : ''}${
+                        syncDurationText(this.syncRows.get(syncFileKey(file))?.durationMilliseconds)}`)
+                        .fontSize(13)
+                        .fontColor('#5A6773')
+                        .width('100%')
+                      Text(`${syncSizeText(this.syncRows.get(syncFileKey(file))?.received ?? 0)} / ${syncSizeText(file.size)}`)
                         .fontSize(13)
                         .fontColor('#5A6773')
                         .width('100%')
                     }.layoutWeight(1).alignItems(HorizontalAlign.Start)
 
-                    if (this.syncRows[index] === '同步完成') {
+                    if (this.syncRows.get(syncFileKey(file))?.status === '同步完成') {
                       Column({ space: 4 }) {
                         Button('播放').type(ButtonType.Normal).fontSize(14).fontColor('#FFFFFF')
                           .backgroundColor('#176C83').borderRadius(8).width(64).height(36)
-                          .enabled(!this.syncBusy).onClick(() => this.openPlayer(file))
+                          .enabled(this.ready && !this.syncBusy).onClick(() => this.openPlayer(file))
                         Button('导出').type(ButtonType.Normal).fontSize(14).fontColor('#176C83')
                           .backgroundColor('#EDF4F5').borderRadius(8).width(64).height(36)
-                          .enabled(!this.syncBusy).onClick(() => this.exportLocalAudio(file))
+                          .enabled(this.ready && !this.syncBusy).onClick(() => this.exportLocalAudio(file))
                       }
                     } else {
                       Progress({
-                        value: transferPercent(this.syncReceived[index] ?? 0, file.size),
+                        value: transferPercent(this.syncRows.get(syncFileKey(file))?.received ?? 0, file.size),
                         total: 100,
                         type: ProgressType.Linear
                       }).width(80).color('#176C83')
@@ -489,11 +497,11 @@ struct Index {
                   .backgroundColor('#FFFFFF')
                   .border({ width: { bottom: 1 }, color: '#E8ECEF' })
                   .gesture(LongPressGesture().onAction(() => {
-                    if (!this.syncBusy && this.syncRows[index] === '同步完成') {
+                    if (this.ready && !this.syncBusy && this.syncRows.get(syncFileKey(file))?.status === '同步完成') {
                       this.deleteLocal(file);
                     }
                   }))
-                }, (file: WaveNoteFile) => `${file.mode}:${file.name}`)
+                }, (file: WaveNoteFile) => syncFileKey(file))
                 if (!this.syncBusy && this.syncFiles.length === 0 && this.syncMessage.startsWith('同步完成')) {
                   Text('暂无录音文件').fontSize(14).fontColor('#738087').width('100%')
                     .backgroundColor('#FFFFFF').padding({ left: 20, right: 20, top: 18, bottom: 18 })
@@ -501,12 +509,14 @@ struct Index {
                 this.note(
                   '音频仅保存在本机。长按已完成文件可删除本地音频；停止同步会保留断点，如设备未确认停止，需重新连接。')
               }
-              this.listRow('设备设置', this.detail, () => this.openSettings(),!this.syncBusy && !this.fastActive)
-              this.listRow('设备文件与快传', this.transferState, () => {
-                this.page = 'files';
-                this.loadFiles();
-              },!this.syncBusy && !this.fastActive)
-            } else if (!this.fastActive && !this.selecting) {
+              if (this.ready) {
+                this.listRow('设备设置', this.detail, () => this.openSettings(), !this.syncBusy && !this.fastActive)
+                this.listRow('设备文件与快传', this.transferState, () => {
+                  this.page = 'files';
+                  this.loadFiles();
+                }, !this.syncBusy && !this.fastActive)
+              }
+            } else if (!this.selecting) {
               this.title('附近设备')
               if (this.devices.length === 0) {
                 this.note('扫描后，附近的 Note 设备会显示在这里。')
@@ -519,6 +529,15 @@ struct Index {
             this.listRow('维护与诊断', '', () => {
               this.page = 'maintenance';
             })
+          }
+          if (this.page === 'localDownloads') {
+            this.listRow('刷新', this.localDownloadsStatus, () => this.refreshLocalDownloads())
+            ForEach(this.localDownloads, (audio: WaveNoteLocalAudio) => {
+              this.listRow(audio.fileName,
+                `${audio.serialNumber ?? ''} · ${audio.mode === 1 ? 'Note' : 'Call'} · ${syncSizeText(audio.oggBytes ?? 0)}${
+                  syncDurationText(audio.durationMilliseconds)}\n${new Date(audio.completedMilliseconds ?? 0).toLocaleString()} · 点按删除`,
+                () => this.removeLocalDownload(audio))
+            }, (audio: WaveNoteLocalAudio) => audio.file)
           }
           if (this.page === 'ota') {
             Text(this.ready ? '业务蓝牙已就绪' : '业务蓝牙未就绪')
@@ -633,12 +652,9 @@ struct Index {
             this.note('设备日志与 SDK 调试日志独立。')
             this.title('连接管理')
             this.listRow('断开连接', '', () => this.sdk.disconnectDevice(), !this.settingBusy, true)
-            this.listRow('解绑设备', '',
-              () => this.confirm('解绑当前设备', () => this.sdk.unbindCurrentDevice(e => this.result(e))),
-              !this.settingBusy, true)
+            this.listRow('解绑设备', '', () => this.confirmUnbind(false), !this.settingBusy, true)
             this.listRow('解绑设备并清空内容', 'R202 会清空设备内容',
-              () => this.confirm('解绑并清空 R202 文件（R201仅解绑）',
-                () => this.sdk.unbindCurrentDevice(true, e => this.result(e))), !this.settingBusy, true)
+              () => this.confirmUnbind(true), !this.settingBusy, true)
             this.note(IDENTITY_LABEL)
             this.listRow('高级工具', '', () => {
               this.page = 'advanced';
@@ -1002,7 +1018,7 @@ struct Index {
     const adapter: SyncAdapter = {
       recording: (done): void => {
         this.traceFast('recording', `active=${this.fastActive}`);
-        this.syncOperation = this.sdk.recording.refresh((value, error) => {
+        this.sdk.recording.refresh((value, error) => {
           this.traceFast('recordingComplete', `state=${value?.state ?? 0} code=${error?.code ?? 0}`);
           setTimeout(
             () => done(value?.state ?? 0, error ? `录音状态查询失败 ${error.code} · ${error.operation}` : null), 0)
@@ -1050,13 +1066,14 @@ struct Index {
       find: (file, done): void => {
         this.sdk.files.findLocalAudio(this.currentSerial, file.mode as WaveNoteRecordMode, file.name,
           (audio, error) => {
-            done(audio?.rawBytes ?? null, error ? `本地查询失败 ${error.code} · ${error.operation}` : null);
+            done(audio?.rawBytes ?? null, error ? `本地查询失败 ${error.code} · ${error.operation}` : null,
+              audio?.durationMilliseconds);
           });
       },
       download: (file, done): (() => void) => {
         const item = new WaveNoteFile(file.name, file.size, file.mode as WaveNoteRecordMode);
         this.fastDownloading = this.fastActive;
-        this.activeFile = `${file.mode}:${file.name}`;
+        this.activeFile = syncFileKey(file);
         this.transferRate = new DemoTransferRate();
         this.syncSpeed = null;
         const op = this.sdk.files.downloadToStorage(item, this.syncTransport, true, (audio, error) => {
@@ -1071,7 +1088,7 @@ struct Index {
               this.closeFast();
             }
             done(error ? `同步失败 ${error.code} · ${error.operation}` : audio ? null : '下载未交付完整音频',
-              !!audio || error?.code === 1017);
+              !!audio || error?.code === 1017, audio?.durationMilliseconds);
           }, 0);
         }, false);
         this.syncOperation = op;
@@ -1080,29 +1097,18 @@ struct Index {
           op.cancel();
         };
       },
-      row: (file, status): void => {
-        const index = this.syncFiles.findIndex(f => f.mode === file.mode && f.name === file.name);
-        if (index >= 0) {
-          const rows = this.syncRows.slice();
-          rows[index] = status;
-          this.syncRows = rows;
-          if (status === '同步完成') {
-            const received = this.syncReceived.slice();
-            received[index] = file.size;
-            this.syncReceived = received;
-          }
-        }
+      row: (file, status, duration): void => {
+        const key = syncFileKey(file);
+        const row = this.syncRows.get(key);
+        if (!row) return;
+        const received = status === '同步完成' ? file.size : status === '检查本地音频' ? 0 : row.received;
+        this.updateSyncRow(key, { status, received, durationMilliseconds: duration });
       },
-      changed: (files, completed, message): void => {
-        if (files.length !== this.syncFiles.length || files.some(
-          (file: SyncFile, index: number) => this.syncFiles[index]?.name !== file.name ||
-            this.syncFiles[index]?.mode !== file.mode || this.syncFiles[index]?.size !== file.size)) {
-          this.syncRows = files.map(() => '等待同步');
-          this.syncReceived = files.map(() => 0);
-        }
-        this.syncFiles =
-          files.map((file: SyncFile) => new WaveNoteFile(file.name, file.size, file.mode as WaveNoteRecordMode));
-        this.syncCompleted = completed;
+      listed: (files): void => {
+        this.syncRows = reconcileSyncRows(files, this.syncRows);
+        this.syncFiles = files.map(file => new WaveNoteFile(file.name, file.size, file.mode as WaveNoteRecordMode));
+      },
+      changed: (message): void => {
         this.syncMessage = message;
         this.syncBusy = this.sync?.busy ?? false;
       },
@@ -1119,6 +1125,12 @@ struct Index {
       }
     };
     this.sync = new DemoSync(adapter);
+  }
+
+  private updateSyncRow(key: string, row: SyncRow): void {
+    const rows = new Map(this.syncRows);
+    rows.set(key, row);
+    this.syncRows = rows;
   }
 
   private armFastTimeout(): void {
@@ -1243,9 +1255,13 @@ struct Index {
     const session = this.session;
     this.syncTimer = setTimeout(() => {
       this.syncTimer = -1;
-      if (this.ready && this.session === session && !this.syncBusy) {
-        this.startSync();
+      if (!this.ready || this.session !== session || this.syncBusy) return;
+      const state = this.sdk.recording.snapshot.state;
+      if (state === 2 || state === 3) {
+        this.syncMessage = state === 2 ? '正在录音，文件同步已暂停' : '录音已暂停，文件同步已暂停';
+        return;
       }
+      this.startSync();
     }, 1500);
   }
 
@@ -1325,6 +1341,23 @@ struct Index {
   private result(error: WaveNoteError | undefined, confirmation: string = '已保存并确认设备状态'): void {
     this.status = error ? `操作未完成 ${error.code} · ${error.operation}` : confirmation;
     this.append(this.status);
+  }
+
+  private confirmUnbind(eraseDeviceFiles: boolean): void {
+    const device = this.sdk.currentDevice;
+    if (!this.ready || this.settingBusy || !device) return;
+    const session = this.session;
+    const clearsDeviceFiles = eraseDeviceFiles && device.serialNumber.startsWith('R202');
+    this.confirm(clearsDeviceFiles ? '解绑并永久清空当前 R202 的内容' : '解绑当前设备，保留设备内容', () => {
+      if (this.session !== session || !this.ready || this.settingBusy) return;
+      this.settingBusy = true;
+      this.status = clearsDeviceFiles ? '正在解绑并清空内容…' : '正在解绑…';
+      this.sdk.unbindCurrentDevice(eraseDeviceFiles, error => {
+        if (this.session !== session && (this.ready || this.session !== session + 1)) return;
+        this.settingBusy = false;
+        this.result(error, clearsDeviceFiles ? '已解绑，设备内容已清空。' : '已解绑，设备内容保留。');
+      });
+    });
   }
 
   private configure(): void {
@@ -1430,6 +1463,30 @@ struct Index {
     });
   }
 
+  private refreshLocalDownloads(): void {
+    const request = ++this.localDownloadsRequest;
+    this.localDownloads = [];
+    this.localDownloadsStatus = '正在读取…';
+    this.sdk.files.listLocalAudio((items, error) => {
+      if (this.page !== 'localDownloads' || request !== this.localDownloadsRequest) return;
+      this.localDownloads = items ?? [];
+      this.localDownloadsStatus = error ? `读取失败 · ${error.code} · ${error.operation}` :
+        this.localDownloads.length === 0 ? '暂无已下载录音' : '';
+    });
+  }
+
+  private removeLocalDownload(audio: WaveNoteLocalAudio): void {
+    const serial = audio.serialNumber;
+    if (!serial) return;
+    this.confirm('删除本地音频及断点', () => {
+      this.sdk.files.deleteLocalAudio(serial, audio.mode, audio.fileName, error => {
+        if (this.page !== 'localDownloads') return;
+        if (error) this.localDownloadsStatus = `删除失败 · ${error.code} · ${error.operation}`;
+        else this.refreshLocalDownloads();
+      });
+    });
+  }
+
   private localAudio(file: WaveNoteFile): void {
     this.sdk.files.findLocalAudio(this.currentSerial, file.mode, file.name, (audio, error) => {
       if (error) {
@@ -1449,13 +1506,11 @@ struct Index {
         this.result(error);
         if (!error) {
           this.savedPath = '';
-          const index = this.syncFiles.findIndex(f => f.mode === file.mode && f.name === file.name);
-          if (index >= 0) {
-            this.syncFiles = this.syncFiles.filter((_, i) => i !== index);
-            this.syncRows = this.syncRows.filter((_, i) => i !== index);
-            this.syncReceived = this.syncReceived.filter((_, i) => i !== index);
-            this.syncCompleted = Math.max(0, this.syncCompleted - 1);
-          }
+          const key = syncFileKey(file);
+          this.syncFiles = this.syncFiles.filter(f => syncFileKey(f) !== key);
+          const rows = new Map(this.syncRows);
+          rows.delete(key);
+          this.syncRows = rows;
         }
       }));
   }
@@ -1816,7 +1871,8 @@ struct Index {
           top: 12,
           bottom: 6
         })
-      Text(`已完成同步 ${this.syncCompleted}/${this.syncFiles.length} 个文件\n${this.syncMessage}`)
+      Text(`已完成同步 ${Array.from(this.syncRows.values()).filter(row => row.status === '同步完成').length}/${
+        this.syncFiles.length} 个文件\n${this.syncMessage}`)
         .fontSize(14)
         .fontColor('#5A6773')
         .width('100%')
@@ -1829,7 +1885,9 @@ struct Index {
     .opacity(!this.fastSwitchPending && (!this.fastActive || this.syncBusy) ? 1 : 0.55)
     .enabled(!this.fastSwitchPending && (!this.fastActive || this.syncBusy))
     .onClick(() => {
-      if (this.syncBusy) {
+      if (this.fastActive) {
+        this.toggleFast();
+      } else if (this.syncBusy) {
         this.stopSync();
       } else {
         this.startSync();

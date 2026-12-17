@@ -6,7 +6,8 @@ const crypto = require('node:crypto');
 const ts = require(process.env.DEMO_TYPESCRIPT);
 const values = new Map();
 let failStorage = false;
-const prefs = { getSync: (key, fallback) => { if (failStorage) throw Error('I/O'); return values.get(key) ?? fallback; }, putSync: (key, value) => { if (failStorage) throw Error('I/O'); values.set(key, value); }, deleteSync: key => { if (failStorage) throw Error('I/O'); values.delete(key); }, flush: async () => { if (failStorage) throw Error('I/O'); } };
+let failFlush = false;
+const prefs = { getSync: (key, fallback) => { if (failStorage) throw Error('I/O'); return values.get(key) ?? fallback; }, putSync: (key, value) => { if (failStorage) throw Error('I/O'); values.set(key, value); }, deleteSync: key => { if (failStorage) throw Error('I/O'); values.delete(key); }, flush: async () => { if (failStorage || failFlush) throw Error('I/O'); } };
 class WaveNoteError extends Error { constructor(code, operation) { super(operation); this.code = code; this.operation = operation; } }
 class WaveNoteDeviceSignature { constructor(serialSignatureBase64) { this.serialSignatureBase64 = serialSignatureBase64; } }
 class WaveNoteUserKeyPair {
@@ -86,14 +87,30 @@ test('存储失败时不能将设备判定为未绑定', async () => {
   const result = await call(provider(), 'checkOwnership', 'device-a', 'user-a');
   assert.equal(result[0], undefined); assert.ok(result[1]); failStorage = false;
 });
-test('其他用户不能绑定或解绑，原用户解绑后不再拥有', async () => {
+test('解绑只清除指定设备的归属，记录已不存在时仍可完成', async () => {
   values.clear(); failStorage = false;
   const demo = provider();
   assert.equal((await call(demo, 'bind', 'device-a', 'user-a'))[0], undefined);
+  assert.equal((await call(demo, 'bind', 'device-b', 'user-a'))[0], undefined);
   assert.equal((await call(demo, 'bind', 'device-a', 'user-b'))[0].code, 1004);
   assert.equal((await call(demo, 'unbind', 'device-a', 'user-b'))[0].code, 1009);
   assert.equal((await call(demo, 'unbind', 'device-a', 'user-a'))[0], undefined);
   assert.equal((await call(provider(), 'checkOwnership', 'device-a', 'user-a'))[0], 0);
+  assert.equal((await call(demo, 'unbind', 'device-a', 'user-a'))[0], undefined);
+  assert.equal((await call(provider(), 'checkOwnership', 'device-b', 'user-a'))[0], 1);
+});
+
+test('模拟解绑只有在修改写入成功后才报告完成', async () => {
+  values.clear();
+  const demo = provider();
+  assert.equal((await call(demo, 'bind', 'device-a', 'user-a'))[0], undefined);
+  failFlush = true;
+  try {
+    assert.equal((await call(demo, 'unbind', 'device-a', 'user-a'))[0].operation, 'demoOwnershipStorage');
+  } finally {
+    failFlush = false;
+  }
+  assert.equal((await call(demo, 'unbind', 'device-a', 'user-a'))[0], undefined);
 });
 
 test('本地 R202 归属记录不能替代握手材料', async () => {

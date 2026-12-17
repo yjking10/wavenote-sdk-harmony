@@ -1,3 +1,41 @@
+import { DemoRecordingClock } from './DemoClock';
+import { SyncFile } from './DemoSync';
+
+export interface SyncRow {
+  readonly status: string;
+  readonly received: number;
+  readonly durationMilliseconds?: number;
+}
+
+export function syncFileKey(file: SyncFile): string {
+  return `${file.mode}:${file.size}:${file.name}`;
+}
+
+export function reconcileSyncRows(files: SyncFile[], previous: Map<string, SyncRow>): Map<string, SyncRow> {
+  const rows = new Map<string, SyncRow>();
+  for (const file of files) {
+    const key = syncFileKey(file);
+    rows.set(key, previous.get(key) ?? { status: '等待同步', received: 0 });
+  }
+  return rows;
+}
+
+export function syncSizeText(bytes: number): string {
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let size = bytes;
+  let unit = 0;
+  while (size > 900 && unit < units.length - 1) {
+    size /= 1000;
+    unit++;
+  }
+  return `${size.toFixed(unit === 0 || size >= 100 ? 0 : 2)} ${units[unit]}`;
+}
+
+export function syncDurationText(milliseconds: number | undefined): string {
+  if (milliseconds === undefined) return '';
+  return ` · 时长 ${DemoRecordingClock.text(Math.max(0, milliseconds) / 1000)}`;
+}
+
 export function parseGain(text: string): number | null {
   if (!/^\d+$/.test(text)) return null;
   const value = Number(text);
