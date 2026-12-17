@@ -8,6 +8,7 @@ local-credentials.json
 /entry/.r202-debug/
 /build-profile.json5
 entry/libs/*.har
+!entry/libs/wavenote-sdk-0.3.0.har
 **/oh-package-lock.json5
 *.p12
 *.p7b

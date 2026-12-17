@@ -2,7 +2,7 @@
 
 本项目展示如何在 HarmonyOS 应用中集成 WaveNote SDK，完成设备扫描、绑定、连接、录音控制、设备设置、音频文件同步和播放。本文面向应用开发者；服务端鉴权与账户归属由接入方实现。
 
-Demo 使用 `WaveNoteSDK 0.2.8` 候选版 HAR，面向 Note R201 / R202 Opus。可运行参考代码：[Demo 页面](entry/src/main/ets/pages/Index.ets) · [同步控制器](entry/src/main/ets/DemoSync.ts) · [身份 Provider 适配](entry/src/main/ets/HTTPIdentityProvider.ets)。
+Demo 使用 `WaveNoteSDK 0.3.0` 候选版 HAR，面向 Note R201 / R202 Opus。可运行参考代码：[Demo 页面](entry/src/main/ets/pages/Index.ets) · [同步控制器](entry/src/main/ets/DemoSync.ts) · [身份 Provider 适配](entry/src/main/ets/HTTPIdentityProvider.ets)。
 
 精确 API20 软件构建已验证；API12/20 运行兼容、真实身份和硬件功能仍待独立验收。已有 Mate 70 启动和扫描记录；这些记录不代表全部功能验收通过。
 
@@ -16,7 +16,7 @@ Demo 使用 `WaveNoteSDK 0.2.8` 候选版 HAR，面向 Note R201 / R202 Opus。�
 ```json5
 {
   dependencies: {
-    "@wavenote/sdk": "file:./libs/wavenote-sdk-0.2.8.har",
+    "@wavenote/sdk": "file:./libs/wavenote-sdk-0.3.0.har",
     "@wavenote/audio-engine": "file:./libs/wavenote-audio-engine-1.0.0.har",
   },
 }
@@ -220,7 +220,7 @@ Provider 是 SDK 与接入方账户服务之间的适配层。每次调用必须
 
 ## 构建与运行 Demo
 
-1. 安装支持 HarmonyOS 6.0.0 / API20 的 DevEco Studio，并用 DevEco 打开本 Demo 目录。确认 `entry/libs/wavenote-sdk-0.2.8.har` 和 `entry/libs/wavenote-audio-engine-1.0.0.har` 已放入 Demo，依赖声明见 [entry/oh-package.json5](entry/oh-package.json5)。
+1. 安装支持 HarmonyOS 6.0.0 / API20 的 DevEco Studio，并用 DevEco 打开本 Demo 目录。确认 `entry/libs/wavenote-sdk-0.3.0.har` 和 `entry/libs/wavenote-audio-engine-1.0.0.har` 已放入 Demo，依赖声明见 [entry/oh-package.json5](entry/oh-package.json5)。
 2. 如果根目录没有 `build-profile.json5`，将 [build-profile.example.json5](build-profile.example.json5) 复制为 `build-profile.json5`。在 DevEco 中选择 `default` 产品及 Debug 模式，配置适用于目标包名和设备的调试证书与 Profile。
 3. 在 DevEco 中同步依赖，连接设备后构建并运行。
 4. 授予蓝牙权限，扫描并选择设备，绑定成功后连接。Wi-Fi 快传按系统提示完成选网。

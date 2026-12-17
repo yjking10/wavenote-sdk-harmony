@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "cn.wavenote.harmony.demo",
     "vendor": "WaveNote",
-    "versionCode": 208,
-    "versionName": "0.2.8",
+    "versionCode": 300,
+    "versionName": "0.3.0",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }
