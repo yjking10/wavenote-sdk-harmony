@@ -1,9 +1,9 @@
 {
   "name": "entry",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "WaveNote SDK binary integration demo",
   "dependencies": {
-    "@wavenote/sdk": "file:./libs/wavenote-sdk-0.3.0.har",
+    "@wavenote/sdk": "file:./libs/wavenote-sdk-0.3.1.har",
     "@wavenote/audio-engine": "file:./libs/wavenote-audio-engine-1.0.0.har"
   }
 }
