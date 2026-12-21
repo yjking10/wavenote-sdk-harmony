@@ -26,19 +26,19 @@ Demo 使用 `WaveNoteSDK 0.3.1` 候选版 HAR，面向 Note R201 / R202 Opus。�
 
 ## Demo 设备归属与重连
 
-DevEco 直接运行与命令行 Debug、Release 构建共用 [HTTPIdentityProvider](entry/src/main/ets/HTTPIdentityProvider.ets)。未配置 HTTP 服务时，Demo 使用 `demo-user` 和应用私有偏好持久化模拟归属。有 HTTP 配置时，Provider 从宿主登录会话取凭据，通过同一套设备绑定接口查询、绑定和解绑。
+Demo 使用 [HTTPIdentityProvider](entry/src/main/ets/HTTPIdentityProvider.ets)。未配置 HTTP 服务时，Demo 使用 `demo-user` 并在本地保存模拟归属。有 HTTP 配置时，Provider 从宿主登录会话取凭据，通过设备绑定接口查询、绑定和解绑。
 
 当前用户没有成功连接记录时，请手动扫描并选择设备。连接就绪后，SDK 按当前用户保存设备 SN。下次启动时，SDK 从新扫描结果中匹配该 SN 并再次检查归属。有本地绑定记录但还没有成功连接过时，仍需手动选择。
 
-R201 使用本地模拟归属即可联调。R202 的本地 Debug 联调按下节设置；如配置了 HTTP 归属服务，HTTP 分支和 Android 示例一样只处理归属，R202 握手仍需由宿主身份服务提供材料。
+R201 使用本地模拟归属即可联调。R202 的本地 Debug 联调按下节设置。如配置了 HTTP 归属服务，R202 连接时仍需由宿主身份服务提供设备签名和用户密钥。
 
 ## R202 本地真机配置
 
-1. 将 [example-credentials.json](example-credentials.json) 复制为 Harmony Demo 根目录下的 `local-credentials.json`。使用 `demo-user`，将 Android Demo 本机 `local.properties` 中的开发联调值填入 `demoR202CloudPrivateKeyPkcs8B64`，并填写配对的开发用户公私钥（SPKI / PKCS#8，均用 Base64）。如果设备已固定用户公钥，使用与之匹配的密钥对。
-2. 在 DevEco 选择 Debug 构建并运行，也可从 Harmony 工程根目录执行 `bash scripts/build-demo.sh debug`。Hvigor 构建时直接读取该 JSON。修改本地文件后，重新构建并安装 Debug HAP。
-3. 首次连接手动扫描并选择设备。Demo 按所选 R202 的 SN 生成 RSA-2048 PKCS#1 v1.5 / SHA-256 签名，设备用自身 SN 验证。连接成功后，SDK 可在下次启动时自动重连。信任同一开发签名公钥且使用匹配用户密钥的测试设备可共用这份配置。
+1. 将 [example-credentials.json](example-credentials.json) 复制为本 Demo 目录下的 `local-credentials.json`。保留 `demo-user`，按模板填写接入方提供且获授权的开发签名私钥和配对的开发用户公私钥（SPKI / PKCS#8，均用 Base64）。如果设备已固定用户公钥，使用与之匹配的密钥对。
+2. 在 DevEco 打开本 Demo，选择 Debug 构建并运行。修改本地配置后，重新构建并安装 Debug HAP。
+3. 首次连接时手动扫描并选择设备。连接成功后，SDK 可在下次启动时自动重连。
 
-`local.properties` 的 `sdk.dir` 用于定位本机 SDK。实际 JSON 和生成的资源由 Git 忽略。配置了联调材料的 Debug HAP 含开发私钥，只用于受控本地真机测试，请勿分发。Release 构建不会读取本地凭据文件，也不会将联调密钥打入 HAP。发布应用应由宿主身份服务提供签名。
+`local-credentials.json` 已被 Git 忽略。配置了联调材料的 Debug HAP 含开发私钥，只用于受控本地真机测试，请勿分发。Release 构建不会读取本地凭据文件。发布应用应由宿主身份服务提供签名。
 
 ## 初始化与连接
 
@@ -214,14 +214,14 @@ Provider 是 SDK 与接入方账户服务之间的适配层。每次调用必须
 
 服务端应基于当前登录会话鉴权，不以客户端传入的用户标识代替授权；绑定和解绑应具备幂等保护。R202 每次连接都需要取得签名及用户密钥。用户公钥为 X.509 SPKI DER 的 Base64，私钥为 PKCS#8 DER 的 Base64。生产云端私钥不得打包到应用；签名、私钥、登录凭据及原始身份数据不得写入日志或仓库。配置 [HTTPIdentityProvider.ets](entry/src/main/ets/HTTPIdentityProvider.ets) 的网络分支时，宿主须提供登录会话与安全 HTTPS 客户端，负责 TLS 验证、禁止重定向和缓存、限制响应大小及取消请求。
 
-## 蓝牙固件升级与本地音频处理
+## 本地音频处理
 
-当前 Harmony 设备 SDK 不提供蓝牙固件升级入口。Demo 另行集成音频引擎 HAR：已同步的完整 Ogg 可播放、拖动进度、前后跳转 15 秒，并可选择关闭、轻度、均衡或强力降噪。降噪音频可通过系统文档选择器导出为 WAV，原始录音不变；原始 Ogg 导出仍可使用。不要将文件传输完成当作固件升级成功。
+Demo 集成了音频引擎 HAR。已同步的完整 Ogg 可播放、拖动进度、前后跳转 15 秒，并可选择关闭、轻度、均衡或强力降噪。降噪音频可通过系统文档选择器导出为 WAV，原始录音不变；原始 Ogg 导出仍可使用。
 
 ## 构建与运行 Demo
 
 1. 安装支持 HarmonyOS 6.0.0 / API20 的 DevEco Studio，并用 DevEco 打开本 Demo 目录。确认 `entry/libs/wavenote-sdk-0.3.1.har` 和 `entry/libs/wavenote-audio-engine-1.0.0.har` 已放入 Demo，依赖声明见 [entry/oh-package.json5](entry/oh-package.json5)。
-2. 如果根目录没有 `build-profile.json5`，将 [build-profile.example.json5](build-profile.example.json5) 复制为 `build-profile.json5`。在 DevEco 中选择 `default` 产品及 Debug 模式，配置适用于目标包名和设备的调试证书与 Profile。
+2. 如果本 Demo 目录没有 `build-profile.json5`，将 [build-profile.example.json5](build-profile.example.json5) 复制为 `build-profile.json5`。在 DevEco 中选择 `default` 产品及 Debug 模式，配置适用于目标包名和设备的调试证书与 Profile。
 3. 在 DevEco 中同步依赖，连接设备后构建并运行。
 4. 授予蓝牙权限，扫描并选择设备，绑定成功后连接。Wi-Fi 快传按系统提示完成选网。
 
@@ -230,3 +230,5 @@ Provider 是 SDK 与接入方账户服务之间的适配层。每次调用必须
 ## 杰理蓝牙固件升级
 
 设备就绪后，从 **设备设置 → 蓝牙固件升级** 选择本地固件，确认适用型号后开始。Demo 管理所选固件的沙盒副本，并分别显示固件进度与业务连接是否恢复。当前杰理版本在刷写期间不提供可确认的取消能力。蓝牙授权沿用宿主现有声明。
+
+宿主可通过 `sdk.bluetoothFirmwareUpdate.start(filePath, completion)` 启动升级，并通过 `delegate` 或 `snapshot` 获取进度。以最终回调确认升级结果，设备业务连接是否恢复以 SDK 连接状态为准。
