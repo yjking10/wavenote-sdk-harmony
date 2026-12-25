@@ -49,6 +49,12 @@ import { DemoRecordingClock } from '../DemoClock';
 import { DemoTransferRate, SyncRow, fastTransferBlockReason, parseGain, powerLabel, reconcileSyncRows,
   syncDurationText, syncFileKey, syncSizeText, transferPercent, transferSpeedText } from '../DemoPresentation';
 
+function batterySummary(snapshot: WaveNoteSettingsSnapshot): string {
+  const battery = snapshot.batteryLevel === undefined ? '未知' : `${snapshot.batteryLevel}%`;
+  const charging = snapshot.charging === 1 ? '充电中' : snapshot.charging === 0 ? '未充电' : '未知';
+  return `${battery} · ${charging}`;
+}
+
 @Entry
 @Component
 struct Index {
@@ -594,9 +600,18 @@ struct Index {
             this.listRow('模式', this.recordMode === 1 ? 'Note 模式' : 'Call 模式', () => this.showInfo('录音模式',
               `当前：${this.recordMode === 1 ? 'Note 模式' :
                 'Call 模式'}\n\n请使用设备物理开关切换模式，页面随设备状态更新。`))
-            this.listRow('电量', this.settingsSnapshot.batteryLevel === undefined ? '未知' :
-              `${this.settingsSnapshot.batteryLevel}% · ${this.settingsSnapshot.charging === 1 ? '充电中' :
-                this.settingsSnapshot.charging === 0 ? '未充电' : '未知'}`, () => this.showInfo('电量', this.detail))
+            this.listRow('电量', batterySummary(this.settingsSnapshot),
+              () => this.showInfo('电量', batterySummary(this.settingsSnapshot)))
+            Row({ space: 8 }) {
+              Button('获取充电状态').layoutWeight(1)
+                .onClick(() => this.queryBatterySetting(WaveNoteSetting.CHARGING))
+              Button('获取电量').layoutWeight(1)
+                .onClick(() => this.queryBatterySetting(WaveNoteSetting.BATTERY))
+            }
+            .width('100%')
+            .padding({ left: 20, right: 20, bottom: 8 })
+            .backgroundColor('#FFFFFF')
+            .enabled(this.ready && !this.settingBusy && !this.syncBusy && !this.fastActive)
             this.listRow('存储',
               `${this.settingsSnapshot.storageUsed ?? '未知'} / ${this.settingsSnapshot.storageTotal ?? '未知'}`,
               () => this.showInfo('设备存储', '容量保留设备原始单位，此页面仅查看使用情况。'))
@@ -1313,13 +1328,19 @@ struct Index {
     }
   }
 
+  private queryBatterySetting(setting: WaveNoteSetting): void {
+    this.settingControl(done => {
+      this.sdk.deviceSettings.query(setting, (_, error) => done(error));
+    }, '设备设置已更新', '正在读取设备设置…');
+  }
+
   private settingControl(action: (done: (error: WaveNoteError | undefined) => void) => void,
-    confirmation?: string): void {
+    confirmation?: string, pendingMessage: string = '正在保存，等待设备确认…'): void {
     if (!this.ready || this.syncBusy || this.fastActive || this.settingBusy) {
       return;
     }
     this.settingBusy = true;
-    if (confirmation !== undefined) this.status = '正在保存，等待设备确认…';
+    if (confirmation !== undefined) this.status = pendingMessage;
     const session = this.session;
     action(error => {
       if (this.session === session) {
@@ -1828,7 +1849,6 @@ struct Index {
       return;
     }
     this.page = 'settings';
-    this.sdk.refreshDeviceInformation();
   }
 
   @Builder
